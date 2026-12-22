@@ -1,0 +1,126 @@
+name: Daily PhD vacancy monitor
+
+on:
+  workflow_dispatch:
+    inputs:
+      smoke_test:
+        description: "Test with two institutions before running the full search"
+        type: boolean
+        default: true
+  schedule:
+    - cron: '17 3 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phd-monitor
+  cancel-in-progress: false
+
+jobs:
+  crawl:
+    if: github.ref_name == github.event.repository.default_branch && github.event.repository.fork == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      SEARCH_LIMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.smoke_test && '2' || '188' }}
+      CRAWL_SECONDS: ${{ github.event_name == 'workflow_dispatch' && inputs.smoke_test && '600' || '18000' }}
+      URL_CAP_PER_PHASE: ${{ github.event_name == 'workflow_dispatch' && inputs.smoke_test && '10' || '65' }}
+      CACHE_PREFIX: ${{ github.event_name == 'workflow_dispatch' && inputs.smoke_test && 'phd-v18-smoke-' || 'phd-v18-full-' }}
+      API_MAX_CALLS: '0'
+      SCRAPE_LIMIT: '0'
+      PYTHONUNBUFFERED: '1'
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends poppler-utils
+          python -m pip install -r requirements.txt
+          python -m py_compile crawler.py secure_archive.py
+
+      - name: Validate secrets without displaying them
+        env:
+          MATCH_RULES_JSON: ${{ secrets.MATCH_RULES_JSON }}
+          REPORT_PASSWORD: ${{ secrets.REPORT_PASSWORD }}
+        run: |
+          python -c "import crawler,secure_archive; secure_archive.password(); print('Configuration valid.')"
+
+      - name: Restore encrypted state cache
+        uses: actions/cache/restore@v6
+        with:
+          path: .encrypted-state/state.phdenc
+          key: ${{ env.CACHE_PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ env.CACHE_PREFIX }}
+
+      - name: Restore database if available
+        env:
+          REPORT_PASSWORD: ${{ secrets.REPORT_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ -f .encrypted-state/state.phdenc ]]; then
+            python secure_archive.py restore-state .encrypted-state/state.phdenc .
+          elif [[ "$SEARCH_LIMIT" == "188" ]] && gh release view state-seed-v1 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            mkdir -p .encrypted-state
+            gh release download state-seed-v1 --repo "$GITHUB_REPOSITORY" --pattern state.phdenc --dir .encrypted-state
+            python secure_archive.py restore-state .encrypted-state/state.phdenc .
+          else
+            echo "No previous state found; beginning a fresh crawl."
+          fi
+
+      - name: Run three-pass crawler
+        id: crawl
+        env:
+          MATCH_RULES_JSON: ${{ secrets.MATCH_RULES_JSON }}
+        run: |
+          set -euo pipefail
+          echo "Starting search of up to $SEARCH_LIMIT institutions."
+          if python -u crawler.py > "$RUNNER_TEMP/crawl.log" 2>&1; then
+            echo "Crawler finished. Details will be in the encrypted report."
+          else
+            echo "::error::Crawler failed; consult the encrypted diagnostics."
+            exit 1
+          fi
+
+      - name: Encrypt reports and diagnostics
+        id: reports
+        if: always() && (steps.crawl.outcome == 'success' || steps.crawl.outcome == 'failure')
+        env:
+          REPORT_PASSWORD: ${{ secrets.REPORT_PASSWORD }}
+        run: |
+          python secure_archive.py pack-reports reports "$RUNNER_TEMP/crawl.log" encrypted-output/reports.phdenc
+
+      - name: Save encrypted database snapshot
+        id: state
+        if: always() && (steps.crawl.outcome == 'success' || steps.crawl.outcome == 'failure')
+        env:
+          REPORT_PASSWORD: ${{ secrets.REPORT_PASSWORD }}
+        run: |
+          python secure_archive.py pack-state search.sqlite .encrypted-state/state.phdenc
+
+      - name: Persist encrypted database cache
+        if: always() && steps.state.outcome == 'success'
+        uses: actions/cache/save@v6
+        with:
+          path: .encrypted-state/state.phdenc
+          key: ${{ env.CACHE_PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload encrypted reports only
+        if: always() && steps.reports.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: encrypted-phd-reports
+          path: encrypted-output/reports.phdenc
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
