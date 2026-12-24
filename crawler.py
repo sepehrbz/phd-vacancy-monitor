@@ -1,21 +1,22 @@
-"""V19-public: persistent watchlist, linked project evidence, iterative three-pass institutional crawl."""
+"""V20-public: persistent watchlist, linked project evidence, iterative three-pass institutional crawl."""
 import json
 import hashlib
 import csv, os, re, sqlite3, time, datetime, requests
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 from collections import defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from bs4 import BeautifulSoup
 import urllib.robotparser
 from functools import lru_cache
 import threading
+import html
 import subprocess
 from urllib.parse import urljoin
 from email.utils import parsedate_to_datetime
 API = 'https://api.firecrawl.dev/v2/search'
 KEY = ''  # Public free edition: external paid API disabled.
-UA = 'AcademicVacancyResearchBot/19.0'
+UA = 'AcademicVacancyResearchBot/20.0'
 SCRAPE_LIMIT = 0
 SCRAPES = 0
 SCRAPE_CACHE = {}
@@ -27,6 +28,8 @@ OPEN = re.compile('apply|application|deadline|closing date|bewerbung|vacanc|posi
 FUND = re.compile('salary|stipend|funded|scholarship|studentship|employment contract|doctoral contract', re.I)
 LOCK = threading.Lock()
 HOSTS = {}
+HOST_COOLDOWN = {}
+REGIONAL_NAMES = set()
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -182,6 +185,8 @@ def direct_fetch(item):
             with LOCK:
                 lock = HOSTS.setdefault(p.hostname, threading.Lock())
             with lock:
+                if HOST_COOLDOWN.get(p.hostname,0) > time.monotonic():
+                    return (name,url,stamp,"rate_limited","host cooldown after HTTP 429 or 503","")
                 rp = robots(origin)
                 if rp is None or not rp.can_fetch(UA, current):
                     return (name, url, stamp, 'blocked', 'robots unavailable/disallowed: ' + current, '')
@@ -190,6 +195,9 @@ def direct_fetch(item):
                     return (name,url,stamp,'blocked','crawl-delay exceeds safe per-request runtime budget; not retrieved','')
                 r = requests.get(current, headers={'User-Agent': UA}, timeout=(5, 12), allow_redirects=False)
                 time.sleep(delay)
+                if r.status_code == 429 or (r.status_code == 503 and r.headers.get('Retry-After')):
+                    HOST_COOLDOWN[p.hostname]=STOP
+                    return (name,url,stamp,'rate_limited','HTTP '+str(r.status_code)+'; host paused for this run','')
             if r.is_redirect:
                 dest = urljoin(current, r.headers['Location'])
                 if urlsplit(dest).scheme != 'https' or not allowed_host(name,urlsplit(dest).hostname,urlsplit(url).hostname):
@@ -208,18 +216,21 @@ def direct_fetch(item):
             soup = BeautifulSoup(r.text, 'html.parser')
             heading = soup.select_one('main h1, article h1, h1')
             actual_title = heading.get_text(' ', strip=True) if heading else ''
+            structured = list(structured_links(soup,current))
+            if not actual_title or actual_title.lower() in ('job offer','job details','vacancy','job description'):
+                specific=structured_job_title(soup)
+                if specific:actual_title=specific
             discovered = []
-            for a in soup.select('a[href]'):
-                dest = urljoin(current, a['href']).split('#')[0]
+            for href,label in [(a['href'],a.get_text(' ',strip=True)) for a in soup.select('a[href]')]+structured:
+                dest = urljoin(current,href).split('#')[0]
                 dp = urlsplit(dest)
-                label = a.get_text(' ', strip=True)
                 if name in SOURCE_SEEDS and dp.scheme=='https' and dp.hostname and doctoral_heading(label+' '+dp.path.replace('-',' ')) and not NOISE.search(label+' '+dp.path):
                     # Only known institution domains; never follow arbitrary aggregator redirects.
                     for org,domain in REGISTRY.items():
                         if dp.hostname==domain or dp.hostname.endswith('.'+domain):
                             with LINK_LOCK: SOURCE_OFFICIAL.setdefault((name,url),[]).append((org,dest,label,'aggregator source link'))
                             break
-                if dp.scheme == 'https' and dp.hostname and allowed_host(name,dp.hostname,urlsplit(url).hostname) and (dest != current) and (RELEVANT.search(label + ' ' + dp.path) or listing_link_kind(dest,label) or support_kind(dest,label)) and (not re.search('\\.(jpg|png|zip|docx|mp4)$', dp.path, re.I)):
+                if dp.scheme == 'https' and dp.hostname and allowed_host(name,dp.hostname,urlsplit(url).hostname) and (dest != current) and (RELEVANT.search(label + ' ' + dp.path) or listing_link_kind(dest,label) or source_link_kind(name,dest,label) or support_kind(dest,label)) and (not re.search('\\.(jpg|png|zip|docx|mp4)$', dp.path, re.I)):
                     discovered.append((name, dest, label, ''))
             body = 'TITLE: ' + actual_title + '\n' + isolate_text(soup)
             for raw in re.findall(r'https://[^\s<>"]+',body):
@@ -294,6 +305,8 @@ def parse_date(value):
         if a.isdigit(): return datetime.date(int(y),MONTHS[b],int(a))
         return datetime.date(int(y),MONTHS[a],int(b))
     except (ValueError,KeyError,TypeError): return None
+DEADLINE_LABEL=re.compile(DEADLINE_LABEL.pattern+r'|deadline for applicants|applications? due|application period ends|apply no later than|applications? (?:are )?due (?:on|by)',re.I)
+
 def deadline_details(body):
     text=' '.join(body.split())
     # Archived English-language PDF ads sometimes put a clock between day and year.
@@ -379,9 +392,12 @@ def assess(body, title, url, candidate):
     employed = bool(re.search(r'100\s*%\s*employment|full.time (?:employment|position|contract)|employment contract|fixed.term contract|(?:100\s*%|full.time).{0,40}fixed.term',text,re.I))
     pay = bool(re.search(r'salary|gross per month|baseSalary|remuneration|stipend',text,re.I))
     duration = bool(re.search(r'\bduration\s*[:–-]?\s*(?:36|42|48)\s*months\b|(?:position|contract|employment|funding|studentship|offer|appointment).{0,110}\b(?:four|three|4|3)[ -]years?\b|\b(?:four|three|4|3)[ -]years?\b.{0,80}(?:position|contract|employment|funding|studentship|appointment)|(?:position|contract|employment|funding|studentship).{0,90}\b(?:36|42|48) months\b|one year.{0,100}another three years',text,re.I))
+    fee_and_stipend = bool(re.search(r'(?:tuition|course) fees? (?:are |will be )?(?:fully )?(?:covered|waived)|(?:full|100%) tuition (?:fee )?(?:waiver|scholarship)|tuition fee scholarship|fee offset',text,re.I) and re.search(r'\b(?:living allowance|living stipend|annual stipend|monthly stipend|research living allowance)\b',text,re.I))
+    competitive = evidence(r'funding (?:is )?(?:competitive|not guaranteed)|(?:eligible|may apply|can apply|invited to apply) for (?:a |the )?(?:doctoral |university |research )?scholarship|subject to (?:scholarship|funding) approval|partial scholarship|self.funded|stipend only|domestic applicants only',text)
+    negative += competitive
     salaried = employed and duration and pay
     employment = employed and duration
-    status = 'conflicting or conditional funding' if negative else 'explicit fully funded wording' if explicit else 'salaried doctoral contract with duration' if salaried else 'full-time multi-year employment; salary unspecified' if employment else 'unknown; manual verification'
+    status = 'conflicting or conditional funding' if negative else 'explicit fully funded wording' if explicit else 'tuition and living stipend explicitly covered' if fee_and_stipend and duration else 'salaried doctoral contract with duration' if salaried else 'full-time multi-year employment; salary unspecified' if employment else 'unknown; manual verification'
     old = re.search(r'/uploads/(\d{4})/',url)
     historical = bool(old and int(old[1]) < datetime.datetime.now(datetime.timezone.utc).year-1)
     score = sum(v['points'] for v in scores.values())
@@ -465,8 +481,12 @@ def validate_identity(body,title,url):
     if NONJOB.search(heading) or re.search(r'/doctoral-education/|/new-students/|/events/|/news/|/newsroom/|/people/',path): return 'rejected','student information or listing (follow project links)'
     if re.search(r'\bpost[ -]?doc(?:toral)?\b|\bprofessor\b',heading,re.I): return 'rejected','postdoctoral, faculty or mixed heading'
     if path.rstrip('/').endswith('/apply'): return 'duplicate','application form URL'
-    if collective_title(heading): return 'uncertain','collective listing; follow individual project links'
-    if not JOBTITLE.search(heading): return 'uncertain','no explicit individual doctoral job heading'
+    if collective_title(heading) or re.match(r'^(?:possible|potential|example|sample) (?:MPhil/)?(?:PhD|doctoral) projects',heading,re.I): return 'uncertain','collective listing; follow individual project links'
+    if not JOBTITLE.search(heading):
+        # A project catalogue's detail page may have a scientific title rather than 'PhD'.
+        # Only known official project-detail paths plus explicit project-level evidence qualify.
+        if not (regional_project_path(url) and PHD.search(body) and FUND.search(body) and HIRING.search(body) and not re.search(r'\bmultiple (?:PhD|doctoral) (?:projects|opportunities|positions)|(?:following|available) projects (?:are|include)',body,re.I)):
+            return 'uncertain','no explicit individual doctoral job heading'
     if not (HIRING.search(body) or d!='unknown'): return 'uncertain','no hiring evidence'
     return 'accepted','doctoral job heading and hiring wording'
 EXPANSION = [('University of Oxford', 'ox.ac.uk', 'https://www.jobs.ox.ac.uk/'), ('University of Cambridge', 'cam.ac.uk', 'https://www.jobs.cam.ac.uk/'), ('Imperial College London', 'imperial.ac.uk', 'https://www.imperial.ac.uk/jobs/'), ('University College London', 'ucl.ac.uk', 'https://www.ucl.ac.uk/work-at-ucl/'), ('Technical University of Munich', 'tum.de', 'https://www.tum.de/en/about-tum/careers-and-jobs'), ('LMU Munich', 'lmu.de', 'https://www.lmu.de/en/about-lmu/working-at-lmu/'), ('Heidelberg University', 'uni-heidelberg.de', 'https://www.uni-heidelberg.de/en/job-market'), ('RWTH Aachen University', 'rwth-aachen.de', 'https://www.rwth-aachen.de/'), ('Karlsruhe Institute of Technology', 'kit.edu', 'https://www.pse.kit.edu/english/karriere.php'), ('University of Groningen', 'rug.nl', 'https://www.rug.nl/about-ug/work-with-us/job-opportunities/'), ('Eindhoven University of Technology', 'tue.nl', 'https://jobs.tue.nl/en/'), ('University of Twente', 'utwente.nl', 'https://www.utwente.nl/en/organisation/careers/'), ('Utrecht University', 'uu.nl', 'https://www.uu.nl/en/organisation/working-at-utrecht-university/jobs'), ('KU Leuven', 'kuleuven.be', 'https://www.kuleuven.be/personeel/jobsite/jobs'), ('Ghent University', 'ugent.be', 'https://jobs.ugent.be/'), ('Lund University', 'lu.se', 'https://www.lunduniversity.lu.se/about-university/work-lund-university'), ('KTH Royal Institute of Technology', 'kth.se', 'https://www.kth.se/en/om/work-at-kth/lediga-jobb'), ('Uppsala University', 'uu.se', 'https://www.uu.se/en/about-uu/join-us/jobs-and-vacancies'), ('University of Copenhagen', 'ku.dk', 'https://employment.ku.dk/phd/'), ('Aarhus University', 'au.dk', 'https://international.au.dk/about/profile/vacant-positions')]
@@ -804,22 +824,112 @@ def dept_rank(url,title,stamp='',status=''):
             1 if status in ('blocked','redirect_external','error') else 0,
             len([x for x in p.path.split('/') if x]), stamp or '',url)
 
+# Public official entry pages found in source research; search coverage is never assumed.
+EUROPE_COUNT=len(REGISTRY)
+REGIONAL_ROOTS={
+ 'Okinawa Institute of Science and Technology':('Japan','oist.jp',['https://www.oist.jp/admissions/phd-program/apply-phd','https://www.oist.jp/education/student-support']),
+ 'RIKEN':('Japan','riken.jp',['https://www.riken.jp/en/careers/programs/ipa/index.html']),
+ 'University of Chinese Academy of Sciences':('China','ucas.ac.cn',['https://english.ucas.ac.cn/index.php/admission/international-students/financial-aid/6827-ucas-scholarship-for-international-students-2027-call-for-application','https://english.ucas.ac.cn/index.php/admission/international-students/notice/6821-call-for-2027-master-s-doctoral-degree-programs-for-international-students','https://english.ucas.edu.cn/index.php/admission/international-students/financial-aid/6825-cas-anso-scholarship-2027-call-for-applications-to-study-at-ucas','https://english.ucas.ac.cn/index.php/admission/international-students/financial-aid']),
+ 'UNSW Sydney':('Australia','unsw.edu.au',['https://www.unsw.edu.au/research/hdr/find-a-project','https://www.unsw.edu.au/research/hdr/scholarships/main-funding-schemes']),
+ 'Monash University':('Australia','monash.edu',['https://www.monash.edu/science/schools/chemistry/current-students/graduate_research/scholarships']),
+ 'University of Queensland':('Australia','uq.edu.au',['https://study.uq.edu.au/study-options/phd-mphil-professional-doctorate/projects']),
+ 'University of Melbourne':('Australia','unimelb.edu.au',['https://science.unimelb.edu.au/study/graduate-research-in-science']),
+ 'RMIT University':('Australia','rmit.edu.au',['https://www.rmit.edu.au/scholarships/research/phd-scholarship-physics-photonics-optics']),
+ 'University of Auckland':('New Zealand','auckland.ac.nz',['https://www.auckland.ac.nz/en/abi/study-with-us/study-options/find-a-project/phd-projects.html','https://www.auckland.ac.nz/en/study/scholarships-and-awards/scholarship-types/postgraduate-scholarships/doctoral-scholarships/doctoral-research-and-travel-scholarships.html/1000.html']),
+ 'University of Otago':('New Zealand','otago.ac.nz',['https://www.otago.ac.nz/physics/postgraduate/postgraduate-degrees/phd','https://blogs.otago.ac.nz/physicsnews/home/phd-opportunities/']),
+}
+REGIONAL_NAMES=set(REGIONAL_ROOTS)
+for org,(region,domain,urls) in REGIONAL_ROOTS.items():
+    REGISTRY[org]=domain
+    PORTAL_ROOTS.update({u:org for u in urls})
+PORTAL_ROOTS.update({
+ 'https://lifesciencesphd.unige.ch/jobs':'University of Geneva',
+ 'https://www.chem.uzh.ch/en/admin/jobs.html':'University of Zurich',
+ 'https://www.physik.uzh.ch/en/department/jobs.html':'University of Zurich',
+ 'https://www.physik.uzh.ch/en/researcharea/tpp/doctoral-application.html':'University of Zurich',
+ 'https://www.iit.it/phd':'Italian Institute of Technology (IIT)',
+ 'https://www.iit.it/phd-iit':'Italian Institute of Technology (IIT)',
+ 'https://set.kuleuven.be/phd/applicants':'KU Leuven',
+ 'https://research.kuleuven.be/en/career/phd/starting-phd':'KU Leuven',
+ 'https://www.bristol.ac.uk/physics/research/theory/postgrad/':'University of Bristol',
+ 'https://www.bristol.ac.uk/physics/study-with-us/postgraduate/phd-programmes/':'University of Bristol',
+ 'https://web.ub.edu/en/web/beques-doctorat/altres-ajuts':'University of Barcelona',
+ 'https://www.helsinki.fi/en/hilife-helsinki-institute-life-science/about-us/careers':'Helsinki Institute of Life Science (HiLIFE)',
+ 'https://www.helsinki.fi/en/hilife-helsinki-institute-life-science/units/institute-biotechnology/training-and-career-opportunities':'Institute of Biotechnology, University of Helsinki',
+})
+
+
 SOURCE_SEEDS={
     'AcademicTransfer':['https://www.academictransfer.com/en/jobs/'],
     'PhDScanner':['https://www.phdscanner.com/phd-vacancies/standard/','https://www.phdscanner.com/phd-postings/'],
     'FindAPhD':['https://www.findaphd.com/phds/?Keywords=chemistry+phd','https://www.findaphd.com/phds/?Keywords=molecular+dynamics','https://www.findaphd.com/phds/?Keywords=materials+science'],
     'EURAXESS':['https://euraxess.ec.europa.eu/jobs/search'],
-    'ScholarshipDB':['https://scholarshipdb.net/molecular-dynamics-phd-scholarships']}
+    'ScholarshipDB':['https://scholarshipdb.net/molecular-dynamics-phd-scholarships','https://scholarshipdb.net/computational-chemistry-phd-scholarships','https://scholarshipdb.net/materials-science-phd-scholarships']}
+
+def regional_project_path(url):
+    p=urlsplit(url); host=p.hostname or ''; path=p.path.rstrip('/')
+    return bool((host.endswith('.unsw.edu.au') and re.search(r'/research/hdr/our-projects/[^/]+$',path))
+        or (host=='study.uq.edu.au' and re.search(r'/projects/[^/]+$',path))
+        or (host.endswith('.monash.edu') and re.search(r'/scholarships/[^/]+$',path))
+        or (host.endswith('.rmit.edu.au') and re.search(r'/scholarships/research/[^/]+$',path)))
+
+def source_link_kind(name,url,label):
+    p=urlsplit(url); path=p.path.rstrip('/')
+    if name=='EURAXESS' and re.fullmatch(r'/jobs/\d+',path): return 'advertisement'
+    if name=='AcademicTransfer' and re.search(r'/en/jobs/\d+(?:/[^/]+)?$',path): return 'advertisement'
+    if name=='FindAPhD' and (re.search(r'/phds/project/[^/]+',path) or 'p' in dict(parse_qsl(p.query)) and '/phds/project' in path): return 'advertisement'
+    if name=='ScholarshipDB' and re.search(r'/scholarships-in-[^/]+/[^/]+',path): return 'advertisement'
+    if name=='PhDScanner' and re.search(r'/(?:phd-postings|phd-vacancies)/[^/]+/[^/]+$',path): return 'advertisement'
+    if regional_project_path(url): return 'advertisement'
+    if (p.hostname or '').endswith('kuleuven.be') and re.search(r'/personeel/jobsite/jobs/\d+$',path):return 'advertisement'
+    if (p.hostname or '').endswith('uzh.ch') and re.search(r'/job-vacancies/[^/]+/[^/]+$',path):return 'advertisement'
+    if (p.hostname or '').endswith('jku.at') and 'jobOfferId' in dict(parse_qsl(p.query)):return 'advertisement'
+    return listing_link_kind(url,label)
+
+def structured_job_title(soup):
+    found=[]
+    def walk(v,depth=0):
+        if depth>10:return
+        if isinstance(v,list):
+            for x in v[:500]:walk(x,depth+1)
+        elif isinstance(v,dict):
+            kind=v.get('@type',[])
+            if 'JobPosting' in ([kind] if isinstance(kind,str) else kind if isinstance(kind,list) else []) and isinstance(v.get('title'),str):
+                found.append(v['title'])
+            if '@graph' in v:walk(v['@graph'],depth+1)
+    for tag in soup.select('script[type="application/ld+json"]'):
+        try:walk(json.loads(tag.get_text()))
+        except (ValueError,TypeError):pass
+    return found[0][:500] if len(set(found))==1 else ''
+
+def structured_links(soup,current):
+    # Only public JSON-LD explicitly embedded in the retrieved page.
+    def walk(v,depth=0):
+        if depth>12:return
+        if isinstance(v,list):
+            for x in v[:500]: yield from walk(x,depth+1)
+        elif isinstance(v,dict):
+            kind=v.get('@type',[])
+            kinds=[kind] if isinstance(kind,str) else kind if isinstance(kind,list) else []
+            if 'JobPosting' in kinds or 'ListItem' in kinds:
+                u=v.get('url') or (v.get('item') if isinstance(v.get('item'),str) else None)
+                if isinstance(u,str):yield u,str(v.get('title') or v.get('name') or '')[:500]
+            for k in ('@graph','itemListElement','item','mainEntity'):
+                if k in v:yield from walk(v[k],depth+1)
+    for tag in soup.select('script[type="application/ld+json"]'):
+        try:yield from walk(json.loads(tag.get_text()))
+        except (ValueError,TypeError):pass
+
 def source_discovery(end,add_rows):
     """Bounded secondary-source lead discovery, no paid API or bypass.
     Aggregator listings are never treated as official verified vacancies."""
     coverage=[]; leads=[]; official_rows=[]; seen=set()
     budgets=defaultdict(int)
     queues={n:deque((u,'seed',0) for u in us) for n,us in SOURCE_SEEDS.items()}
-    for wave in range(3):
+    for wave in range(5):
         work=[]
         for n,q in queues.items():
-            cap=15
+            cap=36
             while q and budgets[n]<cap:
                 u,label,depth=q.popleft()
                 if (n,u) in seen:continue
@@ -827,30 +937,34 @@ def source_discovery(end,add_rows):
                 seen.add((n,u));budgets[n]+=1;work.append((n,u,label,depth))
         if not work or time.monotonic()>=end:break
         with ThreadPoolExecutor(max_workers=5) as pool:
-            outcomes=pool.map(direct_fetch,[(n,u) for n,u,_,_ in work])
-            for (n,u,label,depth),result in zip(work,outcomes):
+            metadata={(n,u):(label,depth) for n,u,label,depth in work}
+            completed=set()
+            for result in dispatch_by_host(pool,list(metadata),5,end,[],0,{},direct_fetch):
+                n,u=result[:2]; label,depth=metadata[n,u]; completed.add((n,u))
                 _,_,stamp,status,detail,body=result
                 with LINK_LOCK:
                     links=LINKS.pop((n,u),[])
                     official_rows.extend(SOURCE_OFFICIAL.pop((n,u),[]))
                 coverage.append((n,u,stamp,status,detail,len(links),depth))
-                if status!='ok':continue
-                if depth and doctoral_heading(label+' '+body[:350]):
+                if status not in ('ok','thin_content'):continue
+                if depth and status=='ok' and source_link_kind(n,u,label)=='advertisement' and (JOBTITLE.search(body.split('\n',1)[0]) or doctoral_heading(label+' '+body[:350])):
                     heading=body.split('\n',1)[0].removeprefix('TITLE: ').strip()
                     d,ev=deadline_details(body)
                     leads.append((n,u,heading or label,d,' | '.join(ev),' | '.join(evidence(r'fully funded|salary|stipend|scholarship',body)),'unverified source; country and official advertisement require confirmation'))
                 choices=[]
                 for _,dest,t,_ in clean_rows(links):
                     if NOISE.search(dest+' '+t):continue
-                    kind=listing_link_kind(dest,t)
-                    if kind=='advertisement' and doctoral_heading(t+' '+dest.replace('-',' ')):
+                    kind=source_link_kind(n,dest,t)
+                    if kind=='advertisement' and (doctoral_heading(t+' '+dest.replace('-',' ')) or TOPIC.search(t) or t.strip().lower() in ('','job offer')):
                         leads.append((n,dest,t,'unknown','','','discovered link; not independently verified'))
                         choices.append((0 if TOPIC.search(t+' '+dest) else 1,dest,t,depth+1))
-                    elif kind=='pagination' and depth==0:choices.append((2,dest,t,1))
-                if depth<2:
-                    pagination=sorted({x for x in choices if x[0]==2})[:2]
-                    detail=sorted({x for x in choices if x[0]!=2})[:10]
+                    elif kind in ('pagination','listing') and depth<3:choices.append((2,dest,t,depth+1))
+                if depth<3:
+                    pagination=sorted({x for x in choices if x[0]==2})[:5]
+                    detail=sorted({x for x in choices if x[0]!=2})[:15]
                     queues[n].extend((dest,t,d) for _,dest,t,d in pagination+detail)
+            for (n,u),(label,depth) in metadata.items():
+                if (n,u) not in completed:coverage.append((n,u,'','not_attempted','source runtime budget',0,depth))
     # Explicit coverage for sources not attempted if time budget ran out.
     for n,us in SOURCE_SEEDS.items():
         for u in us:
@@ -865,6 +979,36 @@ def source_discovery(end,add_rows):
         combined[('official link',u)]=('official link',u,t,'unknown','','','institution link from secondary source; verification pending: '+org)
     return coverage,list(combined.values())
 
+
+def dispatch_by_host(pool,queue,workers,end,retries,phase,watched,fetcher=None):
+    if fetcher is None:fetcher=fetch
+    # No batch barrier: one active request per host, refill when any finishes.
+    # Preserve order within each host; no unbounded executor backlog.
+    groups=defaultdict(deque)
+    for item in queue:
+        groups[urlsplit(item[1]).hostname].append((item,0))
+    ready=deque(groups); pending={}
+    while ready or pending:
+        while ready and len(pending)<workers and time.monotonic()<end:
+            host=ready.popleft()
+            if not groups[host]:continue
+            item,attempt=groups[host].popleft()
+            pending[pool.submit(fetcher,item)]=(host,item,attempt)
+        if not pending:break
+        done,_=wait(pending,return_when=FIRST_COMPLETED)
+        for f in done:
+            host,item,attempt=pending.pop(f)
+            result=f.result()
+            status,detail=result[3:5]
+            transient=status=='error' and bool(re.search(r'timed out|timeout|connection reset|connection aborted|remote end closed|502|503|504',detail,re.I))
+            if transient and not attempt and (item in watched or phase==3) and time.monotonic()+25<end:
+                retries.append((phase,*item,status,detail,'retry scheduled'))
+                groups[host].appendleft((item,1))
+            else:
+                if attempt:
+                    retries.append((phase,*item,status,detail,'retry result'))
+                yield result
+            if groups[host]:ready.append(host)
 
 def main():
     run=now()
@@ -885,7 +1029,8 @@ def main():
     """)
     names=list(REGISTRY)
     limit=max(1,int(os.getenv('SEARCH_LIMIT',str(len(names)))))
-    active=set(names[:limit])
+    full_run=limit>=min(EUROPE_COUNT,len(names)) or limit>=len(names)
+    active=set(names if full_run else names[:limit])
     roots=defaultdict(set)
     for n,d in REGISTRY.items():
         roots[n].add('https://'+d+'/')
@@ -931,7 +1076,7 @@ def main():
     validation=[]; provenance=[]; portal_checks=[]; source_coverage=[]; source_leads=[]
     identities={}; body_keys={}; latest={}; good={}; valid_passes=defaultdict(set)
     visits_by={}
-    current_bodies={}; document_rows=[]; source_parent={}; phase_counts=defaultdict(int)
+    current_bodies={}; document_rows=[]; regional_calls={}; retries=[]; source_parent={}; phase_counts=defaultdict(int)
     def write_csv(file,header,rows):
         with open(out/(file+'.csv'),'w',newline='',encoding='utf-8') as f:
             w=csv.writer(f);w.writerow(header);w.writerows(rows)
@@ -959,6 +1104,9 @@ def main():
         # Every previously accepted candidate that cannot be rechecked is downgraded.
         if (n,u) in latest and status!='ok':
             good[n,u]=False
+        if n in REGIONAL_NAMES and status=='ok' and not regional_project_path(u) and PHD.search(body) and FUND.search(body):
+            d,ev=deadline_details(body)
+            regional_calls[n,u]=(REGIONAL_ROOTS[n][0],n,u,body.split('\n',1)[0].removeprefix('TITLE: '),d,' | '.join(ev),' | '.join(evidence(r'fully funded|tuition|stipend|scholarship',body)),'programme/scholarship lead; individual project and award not established',phase)
         if status!='ok':
             current_bodies.pop((n,u),None)
             c.commit();return
@@ -982,7 +1130,7 @@ def main():
         heading=body.split('\n',1)[0].removeprefix('TITLE: ').strip() if body.startswith('TITLE: ') else title
         if doctoral_heading(heading) or any(support_kind(dest,label)=='project_document' for _,dest,label,_ in links):
             current_bodies[n,u]=body[:100000]
-        if not (doctoral_heading(heading) or (n,u) in latest or url_class(u,title)=='vacancy'):
+        if not (doctoral_heading(heading) or (n,u) in latest or url_class(u,title)=='vacancy' or regional_project_path(u)):
             c.commit();return
         decision,reason=validate_identity(body,title,u)
         # Collective programme pages remain manual-review parents, not a single
@@ -1034,7 +1182,10 @@ def main():
             ('coverage',"SELECT i.name,i.url,p.n AS pass,COALESCE(v.status,'not_attempted') AS status FROM v5_inventory i CROSS JOIN (SELECT 1 n UNION ALL SELECT 2 UNION ALL SELECT 3) p LEFT JOIN visits v ON v.name=i.name AND v.url=i.url AND v.pass=p.n AND v.run=?",(run,)),
             ('planned_coverage',"SELECT p.phase,p.name,p.url,COALESCE(v.status,'not_attempted') FROM v10_plan p LEFT JOIN visits v ON p.run=v.run AND p.phase=v.pass AND p.name=v.name AND p.url=v.url WHERE p.run=?",(run,))]:
             sql_csv(file,sql,args)
+        write_csv('regional_funding_calls',['region','institution','url','title','deadline','deadline_evidence','funding_evidence','status','pass'],regional_calls.values())
+        write_csv('retry_log',['pass','institution','url','status','detail','event'],retries)
         write_csv('source_coverage',['source','url','checked','status','detail','links','depth'],source_coverage)
+        write_csv('source_summary',['source','attempted','successful','blocked_or_failed','unverified_leads','status'],((n,sum(row[0]==n and row[3]!='not_attempted' for row in source_coverage),sum(row[0]==n and row[3]=='ok' for row in source_coverage),sum(row[0]==n and row[3] not in ('ok','not_attempted') for row in source_coverage),sum(row[0]==n for row in source_leads),'leads require official verification' if any(row[0]==n for row in source_leads) else 'no verified extraction; access may be incomplete') for n in SOURCE_SEEDS))
         write_csv('aggregator_leads',['source','url','title','deadline','deadline_evidence','funding_evidence','verification_status'],source_leads)
         write_csv('vacancy_validation',['name','url','identity','decision','reason','phase'],validation)
         write_csv('vacancy_provenance',['institution','source_page','destination','label','kind'],provenance)
@@ -1049,7 +1200,7 @@ def main():
             funding=x['funding_status']
             documented=[k for k,v in x['application_document_mentions'].items() if v]
             is_open=deadline!='unknown' and ';' not in deadline and deadline>=str(datetime.datetime.now(datetime.timezone.utc).date())
-            funded=funding in ('explicit fully funded wording','salaried doctoral contract with duration')
+            funded=funding in ('explicit fully funded wording','salaried doctoral contract with duration','tuition and living stipend explicitly covered')
             parent=x.get('project_source_parent','')
             parent_current=not parent or (visits_by.get((n,parent,3))=='ok' and (n,parent) in current_bodies and not CLOSED.search(current_bodies[n,parent]))
             rechecked=x['rechecked_in_pass3'] and good.get((n,u),False) and parent_current
@@ -1059,6 +1210,11 @@ def main():
             row=[n,u,bucket,score,deadline,funding,x['title'],x['last_checked'],x['verification_pass'],','.join(map(str,x['successful_advertisement_passes'])),'; '.join(documented),' | '.join(x['deadline_evidence']),' | '.join(x['funding_evidence']),x['eligibility'],live,x.get('project_source_parent',''),' | '.join(x.get('eligibility_restrictions',[])),' | '.join(x.get('rolling_deadline_evidence',[])),x.get('document_status',''),' | '.join(x.get('application_constraints',[]))]
             ranked.append(row)
             if confirmed: shortlist.append(row)
+        unique={}
+        for row in sorted(ranked,key=lambda x:(x[2]!='shortlist; live page rechecked',-x[3],x[0],x[1])):
+            unique.setdefault(vacancy_key(row[1]),row)
+        ranked=list(unique.values())
+        shortlist=[row for row in ranked if row[2]=='shortlist; live page rechecked']
         write_csv('ranked_review',header,sorted(ranked,key=lambda x:(-x[3],x[0],x[1])))
         write_csv('shortlist',header,sorted(shortlist,key=lambda x:(-x[3],x[4],x[0])))
         write_csv('watchlist_coverage',['name','url','last_score','title','last_known_deadline','pass1','pass2','pass3','status'],((n,u,score,t,d,visits_by.get((n,u,1),'not_attempted'),visits_by.get((n,u,2),'not_attempted'),visits_by.get((n,u,3),'not_attempted'),'current valid advertisement' if good.get((n,u),False) else 'not currently verified') for n,u,score,t,d in c.execute('SELECT name,url,score,title,deadline FROM v17_watch')))
@@ -1079,7 +1235,20 @@ def main():
                 dept.append((n,field,len(urls),len(seen),'identified links fetched; completeness unknown' if seen else 'identified but not retrieved' if urls else 'department not discovered; existence not established'))
         write_csv('department_coverage',['institution','department','identified_urls','successful_urls','status'],dept)
         write_csv('institutions',['name','run','inventory_urls','pass1_ok','pass2_ok','pass3_ok','status'],((n,run,len(inv[n]),counts[n,1],counts[n,2],counts[n,3], 'all three passes retrieved pages; completeness unknown' if all(counts[n,p]>0 for p in (1,2,3)) else 'partial or no retrieval' if n in active else 'outside configured limit') for n in names))
-    def build_queue(phase):
+        write_csv('regional_coverage',['region','registered_institutions','all_three_passes','any_success','verified_shortlist'],((region,len(orgs),sum(all(counts[n,p]>0 for p in (1,2,3)) for n in orgs),sum(any(counts[n,p]>0 for p in (1,2,3)) for n in orgs),sum(row[0] in orgs for row in shortlist)) for region,orgs in [('Europe',[n for n in names if n not in REGIONAL_NAMES])]+[(r,[n for n in names if n in REGIONAL_ROOTS and REGIONAL_ROOTS[n][0]==r]) for r in ('Japan','China','Australia','New Zealand')]))
+        # Plain HTML works offline after decrypting; all values escaped, no remote scripts.
+        def esc(v):return html.escape(str(v),quote=True)
+        sections=['<!doctype html><meta charset="utf-8"><title>Daily PhD search</title><style>body{font:16px system-ui;max-width:1100px;margin:35px auto;padding:16px;color:#17233b}table{border-collapse:collapse;width:100%}td,th{padding:9px;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}th{background:#edf1f7}h2{margin-top:30px}small{color:#555}</style>', '<h1>Daily PhD search — V20</h1><p>'+esc(run)+'</p><p>Coverage is bounded, not exhaustive. Match scores are heuristic; eligibility and complete funding must be checked by the applicant.</p>']
+        sections.append('<p><b>'+str(len(shortlist))+'</b> strict shortlist entries · <b>'+str(sum(row[3]>=60 for row in ranked))+'</b> unique matches ≥60% · <b>'+str(sum(all(counts[n,p]>0 for p in (1,2,3)) for n in active))+'/'+str(len(active))+'</b> active institutions reached in all three passes.</p>')
+        for label,rows in [('Strict shortlist',shortlist),('Manual review — score ≥60',[row for row in ranked if row[3]>=60 and row[2]!='shortlist; live page rechecked'])]:
+            sections.append('<h2>'+esc(label)+'</h2><table><tr><th>Institution / project</th><th>Score / deadline</th><th>Funding / verification</th><th>Document mentions</th></tr>')
+            for row in sorted(rows,key=lambda x:(-x[3],x[4])):
+                href=esc(row[1]) if canonical(row[1]) else '#'
+                sections.append('<tr><td>'+esc(row[0])+'<br><a href="'+href+'">'+esc(row[6])+'</a></td><td>'+esc(row[3])+'%<br>'+esc(row[4])+'</td><td>'+esc(row[5])+'<br><small>'+esc(row[14])+'</small></td><td>'+esc(row[10])+'</td></tr>')
+            sections.append('</table>')
+        sections.append('<h2>Coverage</h2><p>See regional_coverage.csv, institutions.csv, department_coverage.csv, source_coverage.csv, retry_log.csv and regional_funding_calls.csv for unverified leads and access failures.</p>')
+        (out/'daily_report.html').write_text(''.join(sections),encoding='utf-8')
+    def build_queue(phase,wave=0):
         groups=defaultdict(list); fields_by=defaultdict(list)
         monitored=watch_rows()
         live_docs={(n,u) for n,u in c.execute("SELECT name,child FROM v17_links WHERE last_seen=? AND kind='project_document'",(run,))}
@@ -1090,15 +1259,17 @@ def main():
             if n not in active or (n,u,phase) in visits_by:continue
             if not canonical(u) or not allowed_host(n,urlsplit(u).hostname,REGISTRY[n]):continue
             kind=url_class(u,t,sn); text=(t or '')+' '+u
+            if kind=='deferred' and source_link_kind(n,u,t)=='advertisement' and not NOISE.search(text):kind='vacancy'
             fields=dept_fields(u,t)
             if (n,u) in parents:priority=0
             elif (n,u) in monitored or ((n,u) in latest and latest[n,u]['compatibility_score']>=60):priority=1
             elif (n,u) in live_docs:priority=2
             elif u in roots[n]:priority=3
-            elif kind in ('archive','deferred') or NOISE.search(text) and not JOBTITLE.search(t or ''):continue
+            elif kind in ('archive','deferred') and not regional_project_path(u) or NOISE.search(text) and not JOBTITLE.search(t or ''):continue
             else:
                 priorities={1:{'portal':6,'vacancy':5,'department_or_group':5,'homepage':3},2:{'department_or_group':5,'vacancy':4,'portal':6,'homepage':3},3:{'vacancy':4,'department_or_group':5,'portal':6,'homepage':3}}
-                priority=priorities[phase].get(kind,7)
+                priority=4 if regional_project_path(u) else priorities[phase].get(kind,7)
+                if stamp and status in ('blocked','redirect_external','unsupported') and not RECRUIT.search(text) and kind!='department_or_group':continue
             scientific=0 if TOPIC.search(text) or re.search(r'nanocrystal|nanoparticle|soft.matter|simulation|computational|coarse.grain|colloid',text,re.I) else 1
             score=(priority,scientific,0 if RECRUIT.search(text) else 1,0 if fields else 1,1 if status in ('blocked','error','redirect_external') else 0,stamp or '',u)
             groups[n].append(score)
@@ -1108,6 +1279,7 @@ def main():
         queues={}
         for n,items in groups.items():
             remaining=max(0,cap-phase_counts[n,phase])
+            if wave==0:remaining=min(remaining,max(10,(cap*2)//3))
             if not remaining:continue
             ordered=sorted(set(items))
             chosen=[]; used=set()
@@ -1144,19 +1316,24 @@ def main():
         return result
 
     def execute_phase(phase,end):
-        workers=max(1,min(24,int(os.getenv('CRAWL_WORKERS','20'))))
-        # Iterative waves: new links can be visited in the same pass, whereas
-        # V16 built just one queue and discarded spare runtime.
+        workers=max(1,min(32,int(os.getenv('CRAWL_WORKERS','24'))))
         maxwaves=max(1,int(os.getenv('CRAWL_WAVES','4')))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for wave in range(maxwaves):
                 if time.monotonic()>=end:break
-                queue=build_queue(phase)
+                queue=build_queue(phase,wave)
                 if not queue:break
                 c.executemany('INSERT OR IGNORE INTO v10_plan VALUES (?,?,?,?)',((run,phase,n,u) for n,u in queue));c.commit()
-                for i in range(0,len(queue),workers):
-                    if time.monotonic()>=end:break
-                    for result in pool.map(fetch,queue[i:i+workers]):record(phase,result)
+                planned=set(queue)
+                deps=defaultdict(set)
+                for n,parent,child in c.execute("SELECT name,parent,child FROM v17_links WHERE kind='project_document'"):
+                    if (n,parent) in planned and (n,child) in planned and parent!=child:deps[n,child].add((n,parent))
+                deferred=[]
+                for result in dispatch_by_host(pool,queue,workers,end,retries,phase,watch_rows()):
+                    key=result[:2]
+                    if any((n,u,phase) not in visits_by for n,u in deps[key]):deferred.append(result)
+                    else:record(phase,result)
+                for result in deferred:record(phase,result)
         for n in active:
             hits=sum(st=='ok' for (name,u,p),st in visits_by.items() if name==n and p==phase)
             log_discovery(n,'ok' if hits else 'not_completed',f'direct_pass_{phase}: {hits} successful pages')
@@ -1175,8 +1352,8 @@ def main():
                 continue
             _,st,detail,found=discover((n,'https://'+REGISTRY[n]+'/',strategy))
             log_discovery(n,st,detail);add_rows(found)
-    if limit>=len(names) and time.monotonic()<STOP-300:
-        source_coverage,source_leads=source_discovery(min(time.monotonic()+240,start+span*.42),add_rows)
+    if full_run and time.monotonic()<STOP-300:
+        source_coverage,source_leads=source_discovery(min(time.monotonic()+540,start+span*.42),add_rows)
     else:
         source_coverage=[(n,us[0],'','not_attempted','smoke test or runtime budget',0,0) for n,us in SOURCE_SEEDS.items()]
     c.commit()
@@ -1184,7 +1361,7 @@ def main():
     execute_phase(3,start+span)
     report()
     c.close()
-    print('V19-public finished. See institutions.csv, department_coverage.csv, ranked_review.csv and shortlist.csv. Coverage is bounded, not exhaustive.',flush=True)
+    print('V20-public finished. See institutions.csv, department_coverage.csv, ranked_review.csv and shortlist.csv. Coverage is bounded, not exhaustive.',flush=True)
 
 if __name__=='__main__':
     main()
