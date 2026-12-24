@@ -1,4 +1,4 @@
-"""V18-public: persistent watchlist, linked project evidence, iterative three-pass institutional crawl."""
+"""V19-public: persistent watchlist, linked project evidence, iterative three-pass institutional crawl."""
 import json
 import hashlib
 import csv, os, re, sqlite3, time, datetime, requests
@@ -15,14 +15,14 @@ from urllib.parse import urljoin
 from email.utils import parsedate_to_datetime
 API = 'https://api.firecrawl.dev/v2/search'
 KEY = ''  # Public free edition: external paid API disabled.
-UA = 'AcademicVacancyResearchBot/18.0'
+UA = 'AcademicVacancyResearchBot/19.0'
 SCRAPE_LIMIT = 0
 SCRAPES = 0
 SCRAPE_CACHE = {}
 SCRAPE_LOCK = threading.Lock()
 STOP = time.monotonic() + int(os.getenv('CRAWL_SECONDS', '18000'))
 TOPIC = re.compile('molecular dynamics|atomistic|molecular simulat|computational chem|nanofluid|interfacial water|machine.learning potential|free.energy|computational materials|electronic structure|molecular model', re.I)
-PHD = re.compile('\\bphd\\b|doctoral|doctorat|doktorand|promovendus', re.I)
+PHD = re.compile('predoctoral|doctorando|dottorato|\\bphd\\b|doctoral|doctorat|doktorand|promovendus', re.I)
 OPEN = re.compile('apply|application|deadline|closing date|bewerbung|vacanc|position|recruit', re.I)
 FUND = re.compile('salary|stipend|funded|scholarship|studentship|employment contract|doctoral contract', re.I)
 LOCK = threading.Lock()
@@ -69,6 +69,7 @@ def api_post(url, payload):
                 r.raise_for_status()
             time.sleep(delay)
 LINKS = {}
+SOURCE_OFFICIAL = {}
 LINK_LOCK = threading.Lock()
 RELEVANT = re.compile('phd|doctoral|doctorat|doktor|vacanc|career|jobs|recruit|stellen|emploi|positions|pagination|next page|research group|department|faculty|school|chemistry|physics|materials|biology|biotech|chemical engineering|laborator|wissenschaft|recherche|stellenangebot|vacature|ledig', re.I)
 
@@ -184,8 +185,11 @@ def direct_fetch(item):
                 rp = robots(origin)
                 if rp is None or not rp.can_fetch(UA, current):
                     return (name, url, stamp, 'blocked', 'robots unavailable/disallowed: ' + current, '')
+                delay=max(1,rp.crawl_delay(UA) or rp.crawl_delay('*') or 1)
+                if delay>20 or time.monotonic()+delay+17>=STOP:
+                    return (name,url,stamp,'blocked','crawl-delay exceeds safe per-request runtime budget; not retrieved','')
                 r = requests.get(current, headers={'User-Agent': UA}, timeout=(5, 12), allow_redirects=False)
-                time.sleep(1)
+                time.sleep(delay)
             if r.is_redirect:
                 dest = urljoin(current, r.headers['Location'])
                 if urlsplit(dest).scheme != 'https' or not allowed_host(name,urlsplit(dest).hostname,urlsplit(url).hostname):
@@ -209,6 +213,12 @@ def direct_fetch(item):
                 dest = urljoin(current, a['href']).split('#')[0]
                 dp = urlsplit(dest)
                 label = a.get_text(' ', strip=True)
+                if name in SOURCE_SEEDS and dp.scheme=='https' and dp.hostname and doctoral_heading(label+' '+dp.path.replace('-',' ')) and not NOISE.search(label+' '+dp.path):
+                    # Only known institution domains; never follow arbitrary aggregator redirects.
+                    for org,domain in REGISTRY.items():
+                        if dp.hostname==domain or dp.hostname.endswith('.'+domain):
+                            with LINK_LOCK: SOURCE_OFFICIAL.setdefault((name,url),[]).append((org,dest,label,'aggregator source link'))
+                            break
                 if dp.scheme == 'https' and dp.hostname and allowed_host(name,dp.hostname,urlsplit(url).hostname) and (dest != current) and (RELEVANT.search(label + ' ' + dp.path) or listing_link_kind(dest,label) or support_kind(dest,label)) and (not re.search('\\.(jpg|png|zip|docx|mp4)$', dp.path, re.I)):
                     discovered.append((name, dest, label, ''))
             body = 'TITLE: ' + actual_title + '\n' + isolate_text(soup)
@@ -264,9 +274,9 @@ MONTHS = {
  'aug':8,'august':8,'augustus':8,'août':8,'aout':8,
  'sep':9,'sept':9,'september':9,'septembre':9,
  'oct':10,'october':10,'oktober':10,'octobre':10,
- 'nov':11,'november':11,'novembre':11,'dec':12,'dez':12,'december':12,'dezember':12,'décembre':12,'decembre':12}
+ 'nov':11,'november':11,'novembre':11,'dec':12,'dez':12,'december':12,'dezember':12,'décembre':12,'decembre':12,'enero':1,'febrero':2,'marzo':3,'abril':4,'mayo':5,'junio':6,'julio':7,'agosto':8,'septiembre':9,'octubre':10,'noviembre':11,'diciembre':12,'gennaio':1,'febbraio':2,'maggio':5,'giugno':6,'luglio':7,'settembre':9,'ottobre':10,'novembre':11,'dicembre':12,'januari':1,'februari':2,'mars':3,'april':4,'maj':5,'juni':6,'juli':7,'augusti':8,'oktober':10,'december':12}
 DATE_TOKEN = re.compile(r'(?<!\d)(?:20\d{2}-\d{2}-\d{2}|\d{1,2}[./-]\d{1,2}[./-]20\d{2}|\d{1,2}(?:st|nd|rd|th)?[. ]+[^\W\d_]+[., ]+20\d{2}|[^\W\d_]+[. ]+\d{1,2}(?:st|nd|rd|th)?[,]? +20\d{2})(?!\d)',re.I)
-DEADLINE_LABEL = re.compile(r'application\s+(?:deadline|closes?|closing date|end date)|last(?: date for)? application date|last date to apply|closing date|submission is possible until|apply (?:for (?:this|the) (?:position|vacancy) )?(?:no later than|at least until|on or before|before|by|until)|applications? (?:must be (?:received|submitted) (?:by|before)|close[sd]? (?:on|at)?|(?:are )?accepted until)|deadline(?: for applications)?|solliciteer uiterlijk|uiterste sollicitatiedatum|solliciteren tot|bewerbungsfrist|bewerbungsschluss|date limite(?: de candidature)?|clôture des candidatures',re.I)
+DEADLINE_LABEL = re.compile(r'application\s+(?:deadline|closes?|closing date|end date)|last(?: date for)? application date|last date to apply|closing date|submission is possible until|apply (?:for (?:this|the) (?:position|vacancy) )?(?:no later than|at least until|on or before|before|by|until)|applications? (?:must be (?:received|submitted) (?:by|before)|close[sd]? (?:on|at)?|(?:are )?accepted until)|deadline(?: for applications)?|solliciteer uiterlijk|uiterste sollicitatiedatum|solliciteren tot|bewerbungsfrist|bewerbungsschluss|date limite(?: de candidature)?|clôture des candidatures|fecha l[ií]mite(?: de solicitud)?|plazo de presentaci[oó]n(?: de solicitudes)?|scadenza(?: del bando)?|sista ans[oö]kningsdag|ans[oö]kningsfrist|hakuaika p[aä][aä]ttyy',re.I)
 CLOSED = re.compile(r'applications? (?:are|have been) closed|this (?:vacancy|position) (?:is|has been) (?:closed|filled)|no longer accepting applications|vacancy (?:has expired|is no longer available)|position has been filled',re.I)
 ROLE = re.compile(r'(?i)\b(?:phd|doctoral|doctorat|doktorand|promovendus)\s+(?:position|candidate|student|vacanc|researcher|fellow|project|studentship)|\b(?:position|vacancy)\s+(?:as|for)\s+(?:a\s+)?(?:phd|doctoral)')
 def parse_date(value):
@@ -288,6 +298,7 @@ def deadline_details(body):
     text=' '.join(body.split())
     # Archived English-language PDF ads sometimes put a clock between day and year.
     text=re.sub(r'(\d{1,2}),?\s+\d{1,2}[.:]\d{2}\s*(?:am|pm)\s+(20\d{2})',r'\1 \2',text,flags=re.I)
+    text=re.sub(r'(\d{1,2})\s+de\s+([A-Za-zÀ-ÿ]+)\s+de\s+(20\d{2})',r'\1 \2 \3',text,flags=re.I)
     dates={}
     for m in DEADLINE_LABEL.finditer(text):
         tail=text[m.end():m.end()+100]
@@ -341,6 +352,9 @@ def assess(body, title, url, candidate):
     heading = body.split('\n',1)[0].removeprefix('TITLE: ').strip() if body.startswith('TITLE: ') else title
     # Restrict topic and methods to the research section when recognizable.
     research = re.split(r'\b(?:job requirements|what we ask of you|what we offer|this is what we offer you|your profile|application procedure)\b',text, maxsplit=1,flags=re.I)[0]
+    start=re.search(r'\b(?:project background|project description|description of (?:the )?project|research project description|what are you going to do\?|your tasks|main tasks|assignment|research objectives)\s*[:–-]?',research,re.I)
+    if start and len(research)-start.end()>180:
+        research=heading+' '+research[start.end():]
     scores = {}
     for category,(weight,rules) in RULES.items():
         scope = research if category in ('topic','methods','experience') else text
@@ -352,15 +366,17 @@ def assess(body, title, url, candidate):
         scores['topic']['points'] = min(12,scores['topic']['points'])
     gaps = evidence(r'(?:demonstrable background in machine learning|expertise in (?:the development of )?deep learning|density functional theory|\bDFT\b|ab initio|PyTorch|TensorFlow|topological data analysis)',text)
     docs = {}
-    doc_section=re.search(r'(?:following documents|documents to your application|application (?:procedure|documents|package)|application should include|application must include|how to apply|to apply)[\s:]+',text,re.I)
+    doc_section=re.search(r'(?:following (?:required )?documents|documents to your application|application (?:documents|package)|application should include|application must include|submit the following|include the following|attach the following)[\s:]+',text,re.I) or re.search(r'(?:how to apply|application procedure|to apply)[\s:]+',text,re.I)
     shared_marker=text.find('Shared programme application requirements:')
     doc_scope=text[shared_marker:shared_marker+4500] if shared_marker>=0 else text[doc_section.start():doc_section.start()+3500] if doc_section else text
-    for label,pattern in {'CV':r'curriculum vitae|\bCV\b|résumé|narrative CV','cover letter':r'cover letter|motivation letter','transcripts':r'transcripts?|academic records','diploma':r'diplomas?|degree certificates?','references':r'referees|references?|recommendation letters?','language certificate':r'IELTS|TOEFL|language certificate|English (?:B2|proficiency)','publication list':r'publication list|list of publications','mobility declaration':r'mobility declaration|mobility form|proof of (?:address|residence)|mobility rule compliance','research proposal':r'research proposal|project idea|research statement|understanding of the research project|short essay','writing sample':r'writing sample|sample of (?:your )?(?:original )?scientific writing|thesis abstract|abstract of your MSc thesis|representative publication'}.items():
+    for label,pattern in {'CV':r'curriculum vitae|\bCV\b|résumé|narrative CV','cover letter':r'cover letter|motivation letter','transcripts':r'transcripts?|academic records|marks reports?|grade reports?|records of grades|course grades','diploma':r'diplomas?|(?:academic )?degrees? certificates?|certificate copies of any academic degrees','references':r'referees|references?|recommendation letters?','language certificate':r'IELTS|TOEFL|language certificate|English (?:B2|proficiency)','publication list':r'publication list|list of publications','mobility declaration':r'mobility declaration|mobility form|proof of (?:address|residence)|mobility rule compliance','research proposal':r'research proposal|project idea|research statement|understanding of the research project|short essay','writing sample':r'writing sample|sample of (?:your )?(?:original )?scientific writing|thesis abstract|abstract of your MSc thesis|representative publication'}.items():
         docs[label] = evidence(pattern,doc_scope)
     funding = evidence(r'fully funded|gross monthly salary|employment contract|stipend|scholarship|100\s*%\s*employment|full.time employment|salary of|gross per month|salary range|baseSalary|tuition fees',text)
-    negative = evidence(r'not (?:fully )?funded|self.funded|unfunded|funding is not guaranteed|subject to funding|must secure (?:your own )?funding|home fees only|international fee difference',text)
+    negative = evidence(r'not (?:fully )?funded|self.funded|unfunded|funding is not guaranteed|subject to funding|must secure (?:your own )?funding|home fees only|international fee difference|(?:funding|fully funded|studentship|scholarship).{0,55}(?:UK home|home (?:fee|student)|domestic applicants?)|(?:only|restricted|limited) (?:to |for )?(?:UK|British|home|domestic)|(?:tuition fees|fees) at the UK rate',text)
+    restrictions = evidence(r'mobility rule|MSCA mobility|home fees|UK home students|domestic students|international applicants|nationality|citizenship|security clearance|restricted area|doctoral programme admission',text)
+    rolling = evidence(r'(?:open|applications? (?:accepted|considered)|position remains open) until (?:filled|a suitable candidate)|rolling (?:basis|applications|deadline)|until a suitable candidate (?:is found|has been found)',text)
     explicit = bool(re.search(r'\bfully funded\b',text,re.I))
-    employed = bool(re.search(r'100\s*%\s*employment|full.time (?:employment|position|contract)|employment contract|fixed.term contract',text,re.I))
+    employed = bool(re.search(r'100\s*%\s*employment|full.time (?:employment|position|contract)|employment contract|fixed.term contract|(?:100\s*%|full.time).{0,40}fixed.term',text,re.I))
     pay = bool(re.search(r'salary|gross per month|baseSalary|remuneration|stipend',text,re.I))
     duration = bool(re.search(r'\bduration\s*[:–-]?\s*(?:36|42|48)\s*months\b|(?:position|contract|employment|funding|studentship|offer|appointment).{0,110}\b(?:four|three|4|3)[ -]years?\b|\b(?:four|three|4|3)[ -]years?\b.{0,80}(?:position|contract|employment|funding|studentship|appointment)|(?:position|contract|employment|funding|studentship).{0,90}\b(?:36|42|48) months\b|one year.{0,100}another three years',text,re.I))
     salaried = employed and duration and pay
@@ -369,15 +385,19 @@ def assess(body, title, url, candidate):
     old = re.search(r'/uploads/(\d{4})/',url)
     historical = bool(old and int(old[1]) < datetime.datetime.now(datetime.timezone.utc).year-1)
     score = sum(v['points'] for v in scores.values())
+    if collective_title(heading): score=min(score,59)
     bucket = 'archive review' if historical else 'priority review' if score >= 60 and (explicit or salaried) and not negative and candidate[0] != 'unknown' and ';' not in candidate[0] else 'uncertain review' if score >= 60 else 'lower score review'
-    return {'title':heading,'deadline':candidate[0],'deadline_evidence':deadline_details(body)[1],'funding_evidence':funding,'funding_status':status,'funding_caveats':negative,'duration_evidence':evidence(r'\b(?:four|three|4|3)[ -]years?\b|\b\d+ months\b',text),'eligibility':'not verified','eligibility_evidence':evidence(r'master.s degree|\bMSc\b|eligible|English proficiency|nationality|residency',text),'historical_url_flag':historical,'compatibility_score':score,'categories':scores,'possible_skill_gaps':gaps,'application_document_mentions':docs,'document_status':'mentions in application section' if doc_section else 'mentions only; requirements uncertain','application_constraints':evidence(r'maximum|at most|single PDF|one A4|page limit|mandatory|optional|combined into',text),'review_bucket':bucket,'status':'heuristic assessment; all leads require verification'}
+    return {'title':heading,'deadline':candidate[0],'deadline_evidence':deadline_details(body)[1],'funding_evidence':funding,'funding_status':status,'funding_caveats':negative,'duration_evidence':evidence(r'\b(?:four|three|4|3)[ -]years?\b|\b\d+ months\b',text),'eligibility':'restrictions require confirmation' if restrictions else 'not verified','eligibility_restrictions':restrictions,'rolling_deadline_evidence':rolling,'eligibility_evidence':evidence(r'master.s degree|\bMSc\b|eligible|English proficiency|nationality|residency',text),'historical_url_flag':historical,'compatibility_score':score,'categories':scores,'possible_skill_gaps':gaps,'application_document_mentions':docs,'document_status':'mentions in application section' if doc_section else 'mentions only; requirements uncertain','application_constraints':evidence(r'maximum|at most|single PDF|one A4|page limit|mandatory|optional|combined into',text),'review_bucket':bucket,'status':'heuristic assessment; all leads require verification'}
 
 # V10: conservative recruitment triage; deferred URLs remain in inventory.
 def url_class(url, title='', snippet=''):
     title, snippet = title or '', snippet or ''
     path = urlsplit(url).path.lower()
     text = title + ' ' + path
-    if snippet == 'seed': return 'homepage'
+    if snippet == 'seed': return 'department_or_group' if dept_fields(url,title) and DEPT_STRUCTURE.search(text) else 'homepage'
+    if NOISE.search(text) and not JOBTITLE.search(title): return 'deferred'
+    if re.search(r'\bpost[ -]?doc(?:toral)?\b|\bprofessor\b', title, re.I) and not JOBTITLE.search(title.replace('Post-doctoral','Postdoc')): return 'deferred'
+    if dept_fields(url,title) and DEPT_STRUCTURE.search(text) and not JOBTITLE.search(title) and not re.search(r'/job/view/|/vacancies/[^/]+-\d+',path): return 'department_or_group'
     if re.search(r'career.design.lab|career.guidance|training.program|trainingprogramme|student.profile|student.services|mailman|pipermail|mailing.list|student.organizations|wellbeing|well-being|mentoring', text, re.I) and not ROLE.search(title): return 'deferred'
     if re.search(r'/(?:19\d{2}|20[01]\d|202[0-3])/(?:0?[1-9]|1[0-2])(?:/|$)',path) and not ROLE.search(title): return 'archive'
     if re.search(r'\bpostdoc(?:toral)?\b|associate professor|senior researcher', title, re.I) and not ROLE.search(title): return 'deferred'
@@ -411,7 +431,7 @@ def planned_queue(rows, phase, seen, cap=80):
 PORTAL_ROOTS = {'https://www.uantwerpen.be/en/jobs/vacancies/': 'University of Antwerp', 'https://www.chalmers.se/en/about-chalmers/work-with-us/vacancies/': 'Chalmers University of Technology', 'https://werkenbij.uva.nl/en/vacancies': 'University of Amsterdam', 'https://emploi.cnrs.fr/Offres/Recherche.aspx?lang=EN': 'CNRS', 'https://www.dtu.dk/english/about/job-and-career/vacant-positions': 'Technical University of Denmark', 'https://www.helsinki.fi/en/about-us/careers/open-positions': 'University of Helsinki', 'https://www.aalto.fi/en/open-positions': 'Aalto University', 'https://jobs.ethz.ch/': 'ETH Zurich', 'https://careers.epfl.ch/go/PhD-Student/505174/': 'EPFL', 'https://careers.tudelft.nl/go/All-jobs/9021002/': 'Delft University of Technology'}
 
 def doctoral_heading(text):
-    return bool(re.search(r'\b(?:ph\.?d\.?|doctoral|doctorat|doktorand|promovendus|doktorandienst)\b', text, re.I) and not re.search(r'\bpost[ -]?doc(?:toral)?\b',text,re.I))
+    return bool(re.search(r'\b(?:ph\.?d\.?|doctoral|doctorat|doktorand|promovendus|doktorandienst|predoctoral|doctorando|dottorato|doctorant)\b', text, re.I) and not re.search(r'\bpost[ -]?doc(?:toral)?\b',text,re.I))
 
 def listing_link_kind(url,label):
     p=urlsplit(url); q=dict(parse_qsl(p.query)); path=p.path.lower()
@@ -427,7 +447,7 @@ def listing_link_kind(url,label):
 
 # V13: conservative identity gate; uncertain records remain auditable.
 NONJOB=re.compile(r'training progra[mme]+ for|training program|training programme|doctoral student profile|get to know us|meet our doctoral|student profile|credit plan|career planning|course offerings|doctoral student courses|doctoral courses|phd courses|credit transfer|programme committee|for new doctoral students|info session|mentoring for|model schedule|interview strategies|^doctoral students$|^phd students$|^doctoral education$|^open positions$|^vacancies$|^all jobs$|departmental phd projects|phd projects and funding|^phd programmes?$|^doctoral programmes?$',re.I)
-JOBTITLE=re.compile(r'\b(?:ph\.?d\.?|doctoral|doctorat|doktorand\w*|promovendus)\s+(?:positions?|researchers?|candidates?|fellows?|studentships?|students?|projects?|scholarship holders?)\b|\b(?:positions?|vacancies|studentships?)\b.{0,45}\b(?:phd|doctoral)\b|\b(?:phd|doctoral)\b.{0,12}\b(?:in|on|for)\b|\b(?:doktorand\w*|promovendus|doctorant\w*)\b',re.I)
+JOBTITLE=re.compile(r'\b(?:ph\.?d\.?|doctoral|doctorat|doktorand\w*|promovendus)\s+(?:positions?|researchers?|candidates?|fellows?|studentships?|students?|projects?|scholarship holders?)\b|\b(?:positions?|vacancies|studentships?)\b.{0,45}\b(?:phd|doctoral)\b|\b(?:phd|doctoral)\b.{0,12}\b(?:in|on|for)\b|\b(?:doktorand\w*|promovendus|doctorant\w*)\b|\bcontrato predoctoral\b|\bdoctoral contract\b',re.I)
 HIRING=re.compile(r'we (?:are (?:looking|seeking|hiring|recruiting)|invite applications|offer)|apply (?:now|online|by|before|for|no later)|application deadline|closing date|employment contract|gross monthly salary|submit (?:your|an) application|solliciteer|bewerbung|documents? (?:to|for) your application',re.I)
 def vacancy_key(url):
     p=urlsplit(url); host=(p.hostname or '').lower().removeprefix('www.')
@@ -443,8 +463,9 @@ def validate_identity(body,title,url):
     if d!='unknown' and all(x<str(datetime.datetime.now(datetime.timezone.utc).date()) for x in d.split('; ')): return 'archive','deadline elapsed'
     if re.search(r'/pipermail/|/archive/|/archives/',path) or (path.endswith('.pdf') and re.search(r'(?:19\d{2}|200\d|201\d)[-_./]?|trainingprogram',path) and not re.search(r'20[2-9]\d',path)): return 'archive','archive URL'
     if NONJOB.search(heading) or re.search(r'/doctoral-education/|/new-students/|/events/|/news/|/newsroom/|/people/',path): return 'rejected','student information or listing (follow project links)'
-    if re.search(r'\bpostdoc(?:toral)?\b|\bprofessor\b',heading,re.I): return 'uncertain','mixed or non-doctoral heading'
+    if re.search(r'\bpost[ -]?doc(?:toral)?\b|\bprofessor\b',heading,re.I): return 'rejected','postdoctoral, faculty or mixed heading'
     if path.rstrip('/').endswith('/apply'): return 'duplicate','application form URL'
+    if collective_title(heading): return 'uncertain','collective listing; follow individual project links'
     if not JOBTITLE.search(heading): return 'uncertain','no explicit individual doctoral job heading'
     if not (HIRING.search(body) or d!='unknown'): return 'uncertain','no hiring evidence'
     return 'accepted','doctoral job heading and hiring wording'
@@ -748,6 +769,103 @@ PORTAL_HINTS={
 }
 PORTAL_ROOTS.update({u:n for n,u in PORTAL_HINTS.items() if n in REGISTRY})
 
+# Official institutional and explicit partner pages identified in public web sources; live access and vacancy status still must be checked.
+RECOVERY_ROOTS = {'Université Paris Sciences et Lettres': ['https://prism.psl.eu/-Projects-'], 'University of Bristol': ['https://www.bristol.ac.uk/chemistry/postgraduate/pg-vacancies/', 'https://www.bristol.ac.uk/chemistry/postgraduate/pg-vacancies/phd-studentships-chemistry/'], 'Durham University': ['https://www.durham.ac.uk/departments/academic/physics/postgraduate-study/studentships-funding/', 'https://www.durham.ac.uk/research/institutes-and-centres/condensed-matter-physics/phd-projects/phd-opportunities/'], 'University of Geneva': ['https://www.unige.ch/fitzpatricklab/index.php/positions'], 'ENS Lyon': ['https://www.ens-lyon.fr/en/about-us/working-ens-de-lyon/academic-and-research-positions/phd-postdoc-positions'], 'Institut Pasteur': ['https://research.pasteur.fr/en/project/pact_doctoral_network/'], 'Empa': ['https://www.empa.ch/jobsandeducation'], 'Institute of Molecular Biotechnology (IMBA)': ['https://www.oeaw.ac.at/imba/career-education/open-positions', 'https://training.vbc.ac.at/'], 'Spanish National Research Council (CSIC)': ['https://www.icmm.csic.es/en/joboffer/contrato-predoctoral-en-microscopia-de-fuerzas-guiada-por-inteligencia-artificial-para'], 'National Research Council (CNR)': ['https://selezionionline.cnr.it/jconon/home?lang=en'], 'University of Barcelona': ['https://web.ub.edu/en/web/beques-doctorat/fpi'], 'Institute for Research in Biomedicine (IRB Barcelona)': ['https://www.irbbarcelona.org/en/careers'], 'University of Naples Federico II': ['https://www.slam.unina.it/join-us/'], 'Johannes Kepler University Linz': ['https://www.jku.at/zentrum-fuer-oberflaechen-und-nanoanalytik-zona/cdl-n-phase/open-positions-and-theses/'], 'CIC bioGUNE': ['https://www.cicbiogune.es/node/25258'], 'Institute of Theoretical and Computational Chemistry (IQTCUB)': ['https://www.iqtc.ub.edu/'], 'University of Copenhagen — Department of Chemistry': ['https://employment.ku.dk/phd/'], 'University of Liège': ['https://www.giga.uliege.be/cms/c_4113263/en/giga']}
+PORTAL_ROOTS.update({u:n for n,urls in RECOVERY_ROOTS.items() if n in REGISTRY for u in urls})
+
+# V19: separate auditable source discovery, discipline reservations and
+# recruitment-first queue. Seeds are hints, not proof of available jobs.
+NOISE=re.compile(r'apprenticeship|internship case stud|career.guidance|career.advice|student.committee|for.staff|staff.benefit|/alumni(?:/|$)|/publications(?:/|$)|/publication-list|/people(?:/|$)|/news(?:/|$)|/events(?:/|$)|/courses(?:/|$)|/undergraduate(?:/|$)|/summer.school|/training(?:/|$)|/cookie|/privacy|/accessibility|/login|/saml|/logout',re.I)
+DEPT_STRUCTURE=re.compile(r'department|faculty|faculties|school.of|/schools/|institute.of|research.group|/research/|/phd/|postgraduate.research|/chemistry(?:/|$)|/physics(?:/|$)|/biology(?:/|$)|/life-sciences(?:/|$)|/bioengineering(?:/|$)|/materials(?:/|$)|/chemical-engineering(?:/|$)|/biotechnology(?:/|$)',re.I)
+RECRUIT=re.compile(r'phd[- /_]*(?:position|studentship|vacanc|opportunit|project|admission)|doctoral[- /_]*(?:position|vacanc|opportunit|project)|open[- /_]*positions|vacanc|recruit|stellenangebot|job.offer|offres.d.emploi|doctorant',re.I)
+DEPT_PATTERNS.update({
+    'chemistry':r'\bchemistry\b|\bchimie\b|\bchemie\b|\bquimica\b|\bquímica\b|\bchimica\b|\bkemi\b|\bkemia\b|chemisch|\bchem\b',
+    'physics':r'\bphysics\b|\bphysik\b|\bphysique\b|\bfysik\b|\bfysikk\b|\bfysica\b|\bfisica\b|\bfísica\b|\bphys\b',
+    'chemical engineering':r'chemical.engineering|chemical.process|g[eé]nie.chimique|verfahrenstechnik|chemieingenieur|ingegneria.chimica|ingenier[ií]a.qu[ií]mica|kemiteknik|chemische.technologie',
+    'materials science and engineering':r'materials.science|materials.engineering|materialwissenschaft|werkstoff|scienza.dei.materiali|science.des.mat[eé]riaux|materialteknik|materials.department|\bmaterials\b',
+    'biology':r'\bbiology\b|\bbiologie\b|life.sciences|\bbiologi\b|\bbiologia\b|\bbiología\b|biosciences',
+    'biotech engineering':r'biotechnolog|biotechnik|bioengineering|biological.engineering|bioingenier|bioprocess|biomedic.*engineering'})
+def dept_fields(url,title=''):
+    p=urlsplit(url)
+    text=' '.join((p.hostname or '',p.path,title or '')).replace('_',' ').replace('-',' ').replace('.',' ')
+    return [f for f,pat in DEPT_PATTERNS.items() if re.search(pat,text,re.I)]
+
+def collective_title(heading):
+    return bool(re.search(r'^(?:phd studentships|phd projects|available phd projects(?: in .+)?|doctoral projects|phd opportunities|doctoral opportunities|phd vacancies|doctoral vacancies)(?:\s*[:–-].*)?$|\b[2-9]\d*\s+(?:phd|doctoral)\s+positions|predoctoral programme|list of (?:phd|doctoral) projects',heading.strip(),re.I))
+
+def dept_rank(url,title,stamp='',status=''):
+    # A shallow school/department homepage or its recruitment page beats an
+    # arbitrary publication, profile or research article containing keywords.
+    p=urlsplit(url)
+    text=(title or '')+' '+p.path
+    return (0 if RECRUIT.search(text) else 1,
+            1 if p.query else 0,
+            0 if DEPT_STRUCTURE.search(text) else 1,
+            1 if status in ('blocked','redirect_external','error') else 0,
+            len([x for x in p.path.split('/') if x]), stamp or '',url)
+
+SOURCE_SEEDS={
+    'AcademicTransfer':['https://www.academictransfer.com/en/jobs/'],
+    'PhDScanner':['https://www.phdscanner.com/phd-vacancies/standard/','https://www.phdscanner.com/phd-postings/'],
+    'FindAPhD':['https://www.findaphd.com/phds/?Keywords=chemistry+phd','https://www.findaphd.com/phds/?Keywords=molecular+dynamics','https://www.findaphd.com/phds/?Keywords=materials+science'],
+    'EURAXESS':['https://euraxess.ec.europa.eu/jobs/search'],
+    'ScholarshipDB':['https://scholarshipdb.net/molecular-dynamics-phd-scholarships']}
+def source_discovery(end,add_rows):
+    """Bounded secondary-source lead discovery, no paid API or bypass.
+    Aggregator listings are never treated as official verified vacancies."""
+    coverage=[]; leads=[]; official_rows=[]; seen=set()
+    budgets=defaultdict(int)
+    queues={n:deque((u,'seed',0) for u in us) for n,us in SOURCE_SEEDS.items()}
+    for wave in range(3):
+        work=[]
+        for n,q in queues.items():
+            cap=15
+            while q and budgets[n]<cap:
+                u,label,depth=q.popleft()
+                if (n,u) in seen:continue
+                if time.monotonic()>=end:break
+                seen.add((n,u));budgets[n]+=1;work.append((n,u,label,depth))
+        if not work or time.monotonic()>=end:break
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            outcomes=pool.map(direct_fetch,[(n,u) for n,u,_,_ in work])
+            for (n,u,label,depth),result in zip(work,outcomes):
+                _,_,stamp,status,detail,body=result
+                with LINK_LOCK:
+                    links=LINKS.pop((n,u),[])
+                    official_rows.extend(SOURCE_OFFICIAL.pop((n,u),[]))
+                coverage.append((n,u,stamp,status,detail,len(links),depth))
+                if status!='ok':continue
+                if depth and doctoral_heading(label+' '+body[:350]):
+                    heading=body.split('\n',1)[0].removeprefix('TITLE: ').strip()
+                    d,ev=deadline_details(body)
+                    leads.append((n,u,heading or label,d,' | '.join(ev),' | '.join(evidence(r'fully funded|salary|stipend|scholarship',body)),'unverified source; country and official advertisement require confirmation'))
+                choices=[]
+                for _,dest,t,_ in clean_rows(links):
+                    if NOISE.search(dest+' '+t):continue
+                    kind=listing_link_kind(dest,t)
+                    if kind=='advertisement' and doctoral_heading(t+' '+dest.replace('-',' ')):
+                        leads.append((n,dest,t,'unknown','','','discovered link; not independently verified'))
+                        choices.append((0 if TOPIC.search(t+' '+dest) else 1,dest,t,depth+1))
+                    elif kind=='pagination' and depth==0:choices.append((2,dest,t,1))
+                if depth<2:
+                    pagination=sorted({x for x in choices if x[0]==2})[:2]
+                    detail=sorted({x for x in choices if x[0]!=2})[:10]
+                    queues[n].extend((dest,t,d) for _,dest,t,d in pagination+detail)
+    # Explicit coverage for sources not attempted if time budget ran out.
+    for n,us in SOURCE_SEEDS.items():
+        for u in us:
+            if (n,u) not in seen:coverage.append((n,u,'','not_attempted','budget',0,0))
+    # Deduplicate by source URL, preferring fetched records.
+    combined={}
+    for row in leads:
+        k=row[:2]
+        if k not in combined or row[-1].startswith('unverified source'):combined[k]=row
+    add_rows(official_rows)
+    for org,u,t,_ in clean_rows(official_rows):
+        combined[('official link',u)]=('official link',u,t,'unknown','','','institution link from secondary source; verification pending: '+org)
+    return coverage,list(combined.values())
+
+
 def main():
     run=now()
     out=Path('reports'); out.mkdir(exist_ok=True)
@@ -790,7 +908,9 @@ def main():
         for n,u,t,sn in clean_rows(rows):
             if n in REGISTRY and allowed_host(n,urlsplit(u).hostname,REGISTRY[n]):
                 safe.append((n,u,(t or '')[:500],(sn or '')[:1000]))
-        c.executemany('INSERT OR IGNORE INTO v5_inventory VALUES (?,?,?,?)',safe)
+        c.executemany("""INSERT INTO v5_inventory VALUES (?,?,?,?) ON CONFLICT(name,url) DO UPDATE SET
+          title=CASE WHEN (v5_inventory.title IS NULL OR trim(v5_inventory.title)='' OR v5_inventory.title IN ('Official listing seed','Institution homepage')) AND length(excluded.title)>0 THEN excluded.title ELSE v5_inventory.title END,
+          snippet=CASE WHEN (v5_inventory.snippet IS NULL OR trim(v5_inventory.snippet)='') AND length(excluded.snippet)>0 THEN excluded.snippet ELSE v5_inventory.snippet END""",safe)
     add_rows((n,u,'Institution homepage' if u=='https://'+REGISTRY[n]+'/' else 'Official listing seed','seed') for n,us in roots.items() for u in us)
     # Import all historical high-match advertisements, not just last run.
     # Expired dates remain in the watch report but are excluded from daily priority.
@@ -808,7 +928,7 @@ def main():
     watched=watch_rows()
     add_rows((n,u,t,'V17 historical match') for (n,u),(_,t,_) in watched.items())
     c.commit()
-    validation=[]; provenance=[]; portal_checks=[]
+    validation=[]; provenance=[]; portal_checks=[]; source_coverage=[]; source_leads=[]
     identities={}; body_keys={}; latest={}; good={}; valid_passes=defaultdict(set)
     visits_by={}
     current_bodies={}; document_rows=[]; source_parent={}; phase_counts=defaultdict(int)
@@ -867,7 +987,7 @@ def main():
         decision,reason=validate_identity(body,title,u)
         # Collective programme pages remain manual-review parents, not a single
         # high-scoring project. Individual PDF children are assessed separately.
-        collective=bool(re.search(r'\b[2-9]\d*\s+(?:phd|doctoral)\s+positions|predoctoral programme',heading,re.I))
+        collective=collective_title(heading)
         if collective and not project_src and decision=='accepted': reason='collective call; funding and score require project-specific verification'
         key=vacancy_key(u)
         # Exact identity or identical normalized advertisement body, not
@@ -914,12 +1034,14 @@ def main():
             ('coverage',"SELECT i.name,i.url,p.n AS pass,COALESCE(v.status,'not_attempted') AS status FROM v5_inventory i CROSS JOIN (SELECT 1 n UNION ALL SELECT 2 UNION ALL SELECT 3) p LEFT JOIN visits v ON v.name=i.name AND v.url=i.url AND v.pass=p.n AND v.run=?",(run,)),
             ('planned_coverage',"SELECT p.phase,p.name,p.url,COALESCE(v.status,'not_attempted') FROM v10_plan p LEFT JOIN visits v ON p.run=v.run AND p.phase=v.pass AND p.name=v.name AND p.url=v.url WHERE p.run=?",(run,))]:
             sql_csv(file,sql,args)
+        write_csv('source_coverage',['source','url','checked','status','detail','links','depth'],source_coverage)
+        write_csv('aggregator_leads',['source','url','title','deadline','deadline_evidence','funding_evidence','verification_status'],source_leads)
         write_csv('vacancy_validation',['name','url','identity','decision','reason','phase'],validation)
         write_csv('vacancy_provenance',['institution','source_page','destination','label','kind'],provenance)
         write_csv('portal_coverage',['institution','root','page','status','detail','links'],portal_checks)
         write_csv('discovery_strategies',['institution','strategy','status','detail'],((n,d.split(':',1)[0],st,d) for n,st,d in c.execute('SELECT name,status,detail FROM v5_discovery WHERE run=?',(run,))))
         write_csv('recruitment_inventory',['name','url','class','last_checked','last_status','body_hash'],((n,u,url_class(u,t,sn),stamp,status,h) for n,u,t,sn,stamp,status,h in c.execute('SELECT i.name,i.url,i.title,i.snippet,s.stamp,s.status,s.body_hash FROM v5_inventory i LEFT JOIN v10_state s ON i.name=s.name AND i.url=s.url')))
-        header=['name','url','review_bucket','score','deadline','funding_status','title','last_checked','verification_pass','successful_advertisement_passes','application_documents','deadline_evidence','funding_evidence','eligibility','live_status','parent_source']
+        header=['name','url','review_bucket','score','deadline','funding_status','title','last_checked','verification_pass','successful_advertisement_passes','application_documents','deadline_evidence','funding_evidence','eligibility','live_status','parent_source','eligibility_restrictions','rolling_deadline_evidence','document_status','application_constraints']
         ranked=[];shortlist=[]
         for (n,u),x in latest.items():
             score=x['compatibility_score']
@@ -931,10 +1053,10 @@ def main():
             parent=x.get('project_source_parent','')
             parent_current=not parent or (visits_by.get((n,parent,3))=='ok' and (n,parent) in current_bodies and not CLOSED.search(current_bodies[n,parent]))
             rechecked=x['rechecked_in_pass3'] and good.get((n,u),False) and parent_current
-            confirmed=rechecked and score>=60 and is_open and funded and bool(documented) and not x['historical_url_flag'] and not x.get('collective_call',False)
+            confirmed=rechecked and score>=60 and is_open and funded and bool(documented) and x.get('document_status')=='mentions in application section' and not x['historical_url_flag'] and not x.get('collective_call',False)
             bucket='shortlist; live page rechecked' if confirmed else 'manual review' if score>=60 else 'lower score review'
             live=x['live_status'] if good.get((n,u),False) and parent_current else 'latest advertisement or parent check failed or rejected'
-            row=[n,u,bucket,score,deadline,funding,x['title'],x['last_checked'],x['verification_pass'],','.join(map(str,x['successful_advertisement_passes'])),'; '.join(documented),' | '.join(x['deadline_evidence']),' | '.join(x['funding_evidence']),x['eligibility'],live,x.get('project_source_parent','')]
+            row=[n,u,bucket,score,deadline,funding,x['title'],x['last_checked'],x['verification_pass'],','.join(map(str,x['successful_advertisement_passes'])),'; '.join(documented),' | '.join(x['deadline_evidence']),' | '.join(x['funding_evidence']),x['eligibility'],live,x.get('project_source_parent',''),' | '.join(x.get('eligibility_restrictions',[])),' | '.join(x.get('rolling_deadline_evidence',[])),x.get('document_status',''),' | '.join(x.get('application_constraints',[]))]
             ranked.append(row)
             if confirmed: shortlist.append(row)
         write_csv('ranked_review',header,sorted(ranked,key=lambda x:(-x[3],x[0],x[1])))
@@ -952,53 +1074,63 @@ def main():
         dept=[]
         for n in names:
             for field,pattern in DEPT_PATTERNS.items():
-                urls={u for u,t,sn in inv[n] if re.search(pattern,' '.join((u,t)),re.I) and url_class(u,t,sn)=='department_or_group'}
+                urls={u for u,t,sn in inv[n] if field in dept_fields(u,t) and url_class(u,t,sn)=='department_or_group' and not NOISE.search(u+' '+t)}
                 seen={u for u in urls if any(visits_by.get((n,u,p))=='ok' for p in (1,2,3))}
-                dept.append((n,field,len(urls),len(seen),'identified links fetched; completeness unknown' if seen else 'not established'))
+                dept.append((n,field,len(urls),len(seen),'identified links fetched; completeness unknown' if seen else 'identified but not retrieved' if urls else 'department not discovered; existence not established'))
         write_csv('department_coverage',['institution','department','identified_urls','successful_urls','status'],dept)
         write_csv('institutions',['name','run','inventory_urls','pass1_ok','pass2_ok','pass3_ok','status'],((n,run,len(inv[n]),counts[n,1],counts[n,2],counts[n,3], 'all three passes retrieved pages; completeness unknown' if all(counts[n,p]>0 for p in (1,2,3)) else 'partial or no retrieval' if n in active else 'outside configured limit') for n in names))
     def build_queue(phase):
-        groups=defaultdict(list)
+        groups=defaultdict(list); fields_by=defaultdict(list)
         monitored=watch_rows()
         live_docs={(n,u) for n,u in c.execute("SELECT name,child FROM v17_links WHERE last_seen=? AND kind='project_document'",(run,))}
-        # Rank a verified/deferred department link independently per discipline.
-        field_best={}
-        rows=c.execute('SELECT i.name,i.url,i.title,i.snippet,s.stamp FROM v5_inventory i LEFT JOIN v10_state s ON i.name=s.name AND i.url=s.url').fetchall()
-        for n,u,t,sn,stamp in rows:
+        # A watched project PDF needs its live parent checked before the child.
+        parents={(n,p) for n,p,u in c.execute("SELECT name,parent,child FROM v17_links WHERE kind='project_document'") if (n,u) in monitored or (n,u) in live_docs}
+        rows=c.execute('SELECT i.name,i.url,i.title,i.snippet,s.stamp,s.status FROM v5_inventory i LEFT JOIN v10_state s ON i.name=s.name AND i.url=s.url').fetchall()
+        for n,u,t,sn,stamp,status in rows:
             if n not in active or (n,u,phase) in visits_by:continue
             if not canonical(u) or not allowed_host(n,urlsplit(u).hostname,REGISTRY[n]):continue
             kind=url_class(u,t,sn); text=(t or '')+' '+u
-            fields=[f for f,pat in DEPT_PATTERNS.items() if re.search(pat,text,re.I)]
-            if (n,u) in monitored or phase==3 and (n,u) in latest and latest[n,u]['compatibility_score']>=60:
-                priority=0
-            elif (n,u) in live_docs:priority=1
-            elif u in roots[n]:priority=2
-            elif kind in ('archive','deferred'):continue
+            fields=dept_fields(u,t)
+            if (n,u) in parents:priority=0
+            elif (n,u) in monitored or ((n,u) in latest and latest[n,u]['compatibility_score']>=60):priority=1
+            elif (n,u) in live_docs:priority=2
+            elif u in roots[n]:priority=3
+            elif kind in ('archive','deferred') or NOISE.search(text) and not JOBTITLE.search(t or ''):continue
             else:
-                priorities={1:{'portal':3,'vacancy':4,'department_or_group':5,'homepage':2},2:{'department_or_group':3,'vacancy':4,'portal':5,'homepage':2},3:{'vacancy':3,'department_or_group':4,'portal':5,'homepage':2}}
-                priority=priorities[phase].get(kind,6)
+                priorities={1:{'portal':6,'vacancy':5,'department_or_group':5,'homepage':3},2:{'department_or_group':5,'vacancy':4,'portal':6,'homepage':3},3:{'vacancy':4,'department_or_group':5,'portal':6,'homepage':3}}
+                priority=priorities[phase].get(kind,7)
             scientific=0 if TOPIC.search(text) or re.search(r'nanocrystal|nanoparticle|soft.matter|simulation|computational|coarse.grain|colloid',text,re.I) else 1
-            score=(priority,scientific,0 if fields else 1,stamp or '',u)
+            score=(priority,scientific,0 if RECRUIT.search(text) else 1,0 if fields else 1,1 if status in ('blocked','error','redirect_external') else 0,stamp or '',u)
             groups[n].append(score)
-            if kind=='department_or_group':
-                for f in fields:
-                    k=(n,f)
-                    if k not in field_best or score<field_best[k]:field_best[k]=score
-        for (n,f),score in field_best.items():
-            groups[n].append((3 if phase==2 else 4,*score[1:]))
+            if kind=='department_or_group' and not NOISE.search(text):
+                for f in fields:fields_by[n,f].append(dept_rank(u,t,stamp,status))
         cap=max(10,int(os.getenv('URL_CAP_PER_PHASE','65')))
         queues={}
-        for n,rows in groups.items():
-            unique={}
-            for item in rows:
-                u=item[-1]
-                if u not in unique or item<unique[u]:unique[u]=item
-            ordered=sorted(unique.values())
-            priority=[x for x in ordered if x[0]<=2]
-            extra=[x for x in ordered if x[0]>2]
-            remaining=max(0,cap-phase_counts[n,phase]-len(priority))
-            picked=priority+extra[:remaining]
-            if picked:queues[n]=deque(x[-1] for x in picked)
+        for n,items in groups.items():
+            remaining=max(0,cap-phase_counts[n,phase])
+            if not remaining:continue
+            ordered=sorted(set(items))
+            chosen=[]; used=set()
+            def pick(u):
+                if u not in used and len(chosen)<remaining:
+                    chosen.append(u);used.add(u)
+            # Priority watch/parent and entry portals (bounded by cap).
+            # Reserve at least six places where possible for actual department links.
+            reserve=min(6,remaining//2)
+            for x in ordered:
+                if x[0]>3 or len(chosen)>=remaining-reserve:break
+                pick(x[-1])
+            # Round-robin discipline reservation: one previously unvisited
+            # department or group entry per identified field before bulk jobs.
+            # Rotate field order so a small smoke-test cap is not biased.
+            fields=list(DEPT_PATTERNS)
+            shift=(phase-1)*2%len(fields); fields=fields[shift:]+fields[:shift]
+            for f in fields:
+                for x in sorted(fields_by.get((n,f),[])):
+                    if x[-1] not in used:
+                        pick(x[-1]);break
+            for x in ordered:pick(x[-1])
+            if chosen:queues[n]=deque(chosen)
         result=[]
         ordered=[n for n in names if n in queues]
         if ordered:
@@ -1043,12 +1175,16 @@ def main():
                 continue
             _,st,detail,found=discover((n,'https://'+REGISTRY[n]+'/',strategy))
             log_discovery(n,st,detail);add_rows(found)
+    if limit>=len(names) and time.monotonic()<STOP-300:
+        source_coverage,source_leads=source_discovery(min(time.monotonic()+240,start+span*.42),add_rows)
+    else:
+        source_coverage=[(n,us[0],'','not_attempted','smoke test or runtime budget',0,0) for n,us in SOURCE_SEEDS.items()]
     c.commit()
     execute_phase(2,start+span*.66)
     execute_phase(3,start+span)
     report()
     c.close()
-    print('V18-public finished. See institutions.csv, department_coverage.csv, ranked_review.csv and shortlist.csv. Coverage is bounded, not exhaustive.',flush=True)
+    print('V19-public finished. See institutions.csv, department_coverage.csv, ranked_review.csv and shortlist.csv. Coverage is bounded, not exhaustive.',flush=True)
 
 if __name__=='__main__':
     main()
