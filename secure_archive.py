@@ -78,7 +78,7 @@ def pack_reports(directory, log, output, pw):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf,"w",zipfile.ZIP_DEFLATED,compresslevel=6) as z:
         if directory.is_dir():
-            for f in sorted(directory.glob("*.csv")):
+            for f in sorted([*directory.glob("*.csv"), directory / "daily_report.html"]):
                 if f.is_file() and not f.is_symlink():
                     z.write(f,"reports/"+f.name)
         if Path(log).is_file():
