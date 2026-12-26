@@ -1,4 +1,4 @@
-"""V21-public: persistent watchlist, linked project evidence, iterative three-pass institutional crawl."""
+"""V22-public: persistent watchlist, linked project evidence, iterative three-pass institutional crawl."""
 import json
 import hashlib
 import csv, os, re, sqlite3, time, datetime, requests
@@ -14,7 +14,7 @@ import html
 import subprocess
 from urllib.parse import urljoin
 from email.utils import parsedate_to_datetime
-UA = 'AcademicVacancyResearchBot/21.0'
+UA = 'AcademicVacancyResearchBot/22.0'
 STOP = time.monotonic() + int(os.getenv('CRAWL_SECONDS', '18000'))
 TOPIC = re.compile('molecular dynamics|atomistic|molecular simulat|computational chem|nanofluid|interfacial water|machine.learning potential|free.energy|computational materials|electronic structure|molecular model', re.I)
 PHD = re.compile('predoctoral|doctorando|dottorato|\\bphd\\b|doctoral|doctorat|doktorand|promovendus', re.I)
@@ -108,6 +108,30 @@ def isolate_text(soup):
                 text += '\n' + ('Application deadline' if k == 'validThrough' else k) + ': ' + str(j[k])
     return text
 
+def feed_links(raw,current,name):
+    """Extract public RSS/Atom job links. Feed summaries are discovery only."""
+    from xml.etree import ElementTree as ET
+    if len(raw)>3_000_000:return None
+    try:root=ET.fromstring(raw)
+    except ET.ParseError:return None
+    tag=lambda e:e.tag.rsplit('}',1)[-1].lower()
+    if tag(root) not in ('rss','feed','rdf'):return None
+    rows=[];official=[]
+    for item in (e for e in root.iter() if tag(e) in ('item','entry')):
+        if len(rows)+len(official)>=100:break
+        title=next((' '.join((e.text or '').split()) for e in item if tag(e)=='title'),'')
+        if not title or not plausible(title,current):continue
+        for link in (e for e in item if tag(e)=='link'):
+            if link.get('rel','alternate') not in ('alternate',''):continue
+            u=canonical(urljoin(current,link.get('href') or (link.text or '').strip()))
+            if not u:continue
+            org=owner_of(u) if name in SOURCE_SEEDS else None
+            if org:official.append((org,u,title,'aggregator source link'))
+            if allowed_host(name,urlsplit(u).hostname,urlsplit(current).hostname):
+                rows.append((name,u,title,'linked project candidate'))
+            break
+    return rows,official
+
 def direct_fetch(item):
     name, url = item
     stamp = now()
@@ -148,7 +172,16 @@ def direct_fetch(item):
                 result = subprocess.run(['pdftotext', '-layout', '-', '-'], input=r.content, capture_output=True, timeout=20)
                 body = result.stdout.decode('utf-8', 'replace')
                 return (name, url, stamp, 'ok' if result.returncode == 0 and len(body.strip()) >= 150 else 'thin_content', 'PDF text extraction', body)
-            if 'html' not in r.headers.get('Content-Type', '').lower():
+            mime=r.headers.get('Content-Type','').lower()
+            if 'xml' in mime or 'rss' in mime or 'atom' in mime:
+                found=feed_links(r.content,current,name)
+                if found is not None:
+                    discovered,external=found
+                    with LINK_LOCK:
+                        LINKS[name,url]=discovered
+                        if external:SOURCE_OFFICIAL.setdefault((name,url),[]).extend(external)
+                    return name,url,stamp,'ok','public feed; '+str(len(discovered)+len(external))+' doctoral links','TITLE: Recruitment feed listing\nFeed items are secondary discovery links. Each vacancy requires a separate official check.'
+            if 'html' not in mime:
                 return (name, url, stamp, 'unsupported', r.headers.get('Content-Type', ''), '')
             soup = BeautifulSoup(r.content, 'html.parser',from_encoding=r.encoding if r.encoding and r.encoding.lower()!='iso-8859-1' else None)
             heading = soup.select_one('main h1, article h1, h1')
@@ -161,6 +194,11 @@ def direct_fetch(item):
                 specific=structured_job_title(soup)
                 if specific:actual_title=specific
             discovered = []
+            for feed in soup.select('link[href][type]'):
+                if not re.search(r'application/(?:rss|atom)\+xml',feed.get('type',''),re.I):continue
+                dest=canonical(urljoin(current,feed['href']))
+                if dest and allowed_host(name,urlsplit(dest).hostname,urlsplit(url).hostname):
+                    discovered.append((name,dest,'Public vacancy feed','feed discovery'))
             for href,label in [(a['href'],a.get_text(' ',strip=True)) for a in soup.select('a[href]')]+structured:
                 try:dest=canonical(urljoin(current,href))
                 except (ValueError,TypeError):continue
@@ -168,7 +206,7 @@ def direct_fetch(item):
                 dp = urlsplit(dest)
                 if name in SOURCE_SEEDS and not NOISE.search(label+' '+dp.path):
                     org=owner_of(dest)
-                    if org and (OFFER_LINK.search(unquote(dest)) or regional_project_path(dest)) and not NEGROLE.search(label+' '+dp.path.replace('-',' ')):
+                    if org and (OFFER_LINK.search(unquote(dest)) or regional_project_path(dest) or (plausible(label,dest) and RECRUIT.search(dest+' '+label))) and not NEGROLE.search(label+' '+dp.path.replace('-',' ')):
                         with LINK_LOCK: SOURCE_OFFICIAL.setdefault((name,url),[]).append((org,dest,label or actual_title,'aggregator source link'))
                 if name in REGISTRY and (collective_title(actual_title) or RECRUIT.search(current+' '+actual_title)) and len(label)>18 and not NOISE.search(dest+' '+label) and not NEGROLE.search(label) and (TOPIC.search(label) or JOBTITLE.search(label) or PROJECT_DETAIL.search(dp.path)) and allowed_host(name,dp.hostname,urlsplit(url).hostname):
                     discovered.append((name,dest,label,'linked project candidate'))
@@ -287,12 +325,23 @@ def assess_base(body, title, url, candidate):
     start=re.search(r'\b(?:project background|project description|description of (?:the )?project|research project description|what are you going to do\?|your tasks|main tasks|assignment|research objectives)\s*[:–-]?',research,re.I)
     if start and len(research)-start.end()>180:
         research=heading+' '+research[start.end():]
+    requirements=''
+    for match in re.finditer(r'\b(?:job requirements|what we ask of you|your profile|selection criteria|requirements for applicants|required qualifications|desired qualifications|qualifications and skills|your qualifications|candidate profile)\b',text,re.I):
+        block=re.split(r'\b(?:what we offer|this is what we offer|our offer|conditions of employment|employment conditions|application procedure|how to apply|application should include|about the university|contact information)\b',text[match.end():match.end()+3500],1,flags=re.I)[0]
+        if len(block)>50:requirements+=' '+block
     scores = {}
     for category,(weight,rules) in RULES.items():
         scope = research if category in ('topic','methods','experience') else text
         hits = [(points,evidence(pattern,scope)) for points,pattern in rules]
         points, snippets = next(((points,ev) for points,ev in hits if ev),(0,[]))
-        scores[category] = {'points':points,'maximum':weight,'evidence':snippets}
+        # Explicit project requirements can establish method compatibility,
+        # including optional skills. Do not infer experience with an unnamed method.
+        source='research or advertisement' if points else 'no evidence'
+        if category=='methods' and requirements:
+            options=[(p,evidence(pattern,requirements)) for p,pattern in rules]
+            q,ev=max(((p,ev) for p,ev in options if ev),default=(0,[]),key=lambda a:a[0])
+            if q>points:points,snippets,source=q,ev,'explicit requirements section'
+        scores[category] = {'points':points,'maximum':weight,'evidence':snippets,'scope':source}
     # AI development is not equivalent to applying molecular simulation.
     if re.search(r'\bAI for Science\b|protein engineering',heading,re.I):
         scores['topic']['points'] = min(12,scores['topic']['points'])
@@ -330,6 +379,7 @@ def url_class(url, title='', snippet=''):
     title, snippet = title or '', snippet or ''
     path = urlsplit(url).path.lower()
     text = title + ' ' + path
+    if snippet=='feed discovery' or title=='Public vacancy feed':return 'portal'
     if snippet in ('linked project candidate','aggregator source link') and not NEGROLE.search(text):return 'vacancy'
     if snippet == 'seed': return 'department_or_group' if dept_fields(url,title) and DEPT_STRUCTURE.search(text) else 'homepage'
     if NOISE.search(text) and not JOBTITLE.search(title): return 'deferred'
@@ -820,6 +870,9 @@ def regional_project_path(url):
 def source_link_kind(name,url,label):
     label=label or ''
     if board_detail(name,url):return 'advertisement'
+    if label=='Public vacancy feed':return 'listing'
+    if name=='DAAD' and ('phdgermany' in url.lower() or 'phdgermany' in label.lower()) and not re.search(r'info|login|register|impressum',urlsplit(url).path,re.I):
+        return 'listing'
     if urlsplit(url).hostname in ATS and '/jobid:' in unquote(url).lower():return 'advertisement'
     p=urlsplit(url); path=p.path.rstrip('/')
     if name=='EURAXESS' and re.fullmatch(r'/jobs/\d+',path): return 'advertisement'
@@ -892,7 +945,7 @@ def board_detail(name,url):
     return bool(re.search({'EURAXESS':r'^/jobs/\d+/?$','AcademicTransfer':r'^/(?:en|nl)/jobs/\d+',
         'FindAPhD':r'/phds/project/[^/]+','ScholarshipDB':r'/scholarships-in-[^/]+/[^/]+',
         'PhDScanner':r'/phd-(?:postings|vacancies)/(?!standard/?$)[^/]+',
-        'jobs.ac.uk':r'^/job/[^/]+','Academic Positions':r'^/ad/[^/]+/'}.get(name,r'(?!)'),p.path,re.I))
+        'jobs.ac.uk':r'^/job/[^/]+','Academic Positions':r'^/ad/[^/]+/','DAAD':r'/phdgermany/[^/]*(?:detail|offer|position|angebot)[^/]*'}.get(name,r'(?!)'),p.path,re.I))
 def source_title(label,url):
     label=' '.join((label or '').split())
     if not label or GENERIC.fullmatch(label):
@@ -930,6 +983,64 @@ def unique_leads(rows):
         key=(row[0],stable_key(row[1]))
         if key not in by_url or row[3]!='unknown' or row[5]:by_url[key]=row
     return list(by_url.values())
+
+DEPARTMENT_SEEDS = [('Aalto University', 'chemical engineering', 'https://www.aalto.fi/en/school-of-chemical-engineering'), ('Aalto University', 'chemistry', 'https://www.aalto.fi/en/department-of-chemistry-and-materials-science'), ('Aalto University', 'materials science and engineering', 'https://www.aalto.fi/en/department-of-chemistry-and-materials-science'), ('Aalto University', 'physics', 'https://www.aalto.fi/en/department-of-applied-physics'), ('Aarhus University', 'chemistry', 'https://chem.au.dk/en'), ('Australian National University', 'biology', 'https://biology.anu.edu.au/'), ('Australian National University', 'chemistry', 'https://chemistry.anu.edu.au/'), ('Australian National University', 'physics', 'https://physics.anu.edu.au/'), ('BOKU University', 'materials science and engineering', 'https://boku.ac.at/docservice/doktoratsstudien/doktoratsschulen/build-like-nature-resilient-buildings-materials-and-society-buildnature/faculty'), ('CNRS', 'biology', 'https://carrieres.cnrs.fr/en/job/biology/'), ('Centre for Quantum Spintronics (QuSpin)', 'biology', 'https://www.ntnu.edu/biology/sletvik'), ('Centre for Quantum Spintronics (QuSpin)', 'materials science and engineering', 'https://www.ntnu.edu/physics/research/materials-theory'), ('Centre for Quantum Spintronics (QuSpin)', 'physics', 'https://www.ntnu.edu/physics/positions'), ('Chalmers University of Technology', 'chemical engineering', 'https://www.chalmers.se/en/departments/chem/research/chemical-engineering/'), ('Chalmers University of Technology', 'chemistry', 'https://www.chalmers.se/en/departments/chem/research/chemical-engineering/'), ('Chalmers University of Technology', 'materials science and engineering', 'https://www.chalmers.se/en/research/selected-research-areas/materials-science/'), ('Chalmers University of Technology', 'physics', 'https://www.chalmers.se/en/research/doctoral-studies/graduate-schools/physics/'), ('DTU Chemistry', 'chemistry', 'https://www.kemi.dtu.dk/english'), ('Delft University of Technology', 'biotech engineering', 'https://www.tudelft.nl/tnw/over-faculteit/afdelingen/biotechnology'), ('Delft University of Technology', 'chemical engineering', 'https://www.tudelft.nl/tnw/over-faculteit/afdelingen/chemical-engineering/about-the-department/product-and-process-engineering/vacancies'), ('Delft University of Technology', 'materials science and engineering', 'https://www.tudelft.nl/en/faculty-of-applied-sciences/about-faculty/departments/chemical-engineering/chemical-engineering-new/research/societal-fields/materials-design'), ('Delft University of Technology', 'physics', 'https://www.tudelft.nl/tnw/over-faculteit/afdelingen/chemical-engineering/principal-investigators/bijoy-bera/bera-research-group-interfacial-physics-lab/vacancies'), ('ETH Zurich', 'physics', 'https://www.phys.ethz.ch/the-department/ueber-uns/jobs.html'), ('Forschungszentrum Jülich', 'chemistry', 'https://www.fz-juelich.de/en/research/research-fields/young-scientists/young-excellent-scientist-program/multiphase-chemistry-in-a-changing-climate'), ('Forschungszentrum Jülich', 'materials science and engineering', 'https://www.fz-juelich.de/de/institute/institute-of-energy-materials-and-devices-imd'), ('Ghent University', 'biotech engineering', 'https://www.ugent.be/bw/biotechnology/en/about-us'), ('Heidelberg University', 'biology', 'https://www.bio.uni-heidelberg.de/en/faculty-of-biosciences'), ('Heidelberg University', 'physics', 'https://www.physik.uni-heidelberg.de/'), ('Helsinki Institute of Life Science (HiLIFE)', 'physics', 'https://www.helsinki.fi/en/research/doctoral-school/doctoral-education-pilot/pilot-profiles/graduate-school-particle-and-nuclear-physics'), ('Humboldt University of Berlin', 'chemistry', 'https://www.chemie.hu-berlin.de/'), ('Humboldt University of Berlin', 'physics', 'https://www.physik.hu-berlin.de/'), ('Imperial College London', 'biology', 'https://www.imperial.ac.uk/life-sciences/postgraduate/research/phd-opportunities/eligible-supervisors-/'), ('Imperial College London', 'biotech engineering', 'https://www.imperial.ac.uk/bioengineering/research/'), ('Imperial College London', 'chemical engineering', 'https://www.imperial.ac.uk/chemical-engineering/research/phd-opportunities/'), ('Imperial College London', 'chemistry', 'https://www.imperial.ac.uk/natural-sciences/departments/chemistry/postgraduate/phd/phd-studentships/'), ('Imperial College London', 'physics', 'https://www.imperial.ac.uk/physics/students/postgraduate-admissions/phd-opportunities/'), ('Institut Pasteur', 'biology', 'https://research.pasteur.fr/en/project/primer-methods-series-in-computational-biology/'), ('Institut Polytechnique de Paris', 'biology', 'https://www.ip-paris.fr/en/research/research-departments-laboratories-centers-and-projects/departments/department-biology'), ('Institut Polytechnique de Paris', 'chemical engineering', 'https://www.ip-paris.fr/en/research/research-departments-laboratories-centers-and-projects/departments/department-chemistry-and-chemical-engineering'), ('Institut Polytechnique de Paris', 'chemistry', 'https://www.ip-paris.fr/en/research/research-departments-laboratories-centers-and-projects/departments/department-chemistry-and-chemical-engineering'), ('Institut Polytechnique de Paris', 'physics', 'https://www.ip-paris.fr/en/research/research-departments-laboratories-centers-and-projects/departments/department-physics'), ('Institute of Biotechnology, University of Helsinki', 'biotech engineering', 'https://www.helsinki.fi/en/hilife-helsinki-institute-life-science/units/institute-biotechnology'), ('Institute of Biotechnology, University of Helsinki', 'physics', 'https://www.helsinki.fi/en/research/doctoral-school/doctoral-education-pilot/pilot-profiles/graduate-school-particle-and-nuclear-physics'), ('Institute of Science and Technology Austria (ISTA)', 'biology', 'https://phd.ista.ac.at/biology/'), ('Institute of Science and Technology Austria (ISTA)', 'chemistry', 'https://phd.ista.ac.at/chemistry/'), ('Institute of Science and Technology Austria (ISTA)', 'physics', 'https://phd.ista.ac.at/physics/'), ('Karlsruhe Institute of Technology', 'chemistry', 'https://www.chem-bio.kit.edu/504.php'), ('Karlsruhe Institute of Technology', 'physics', 'https://www.physik.kit.edu/english/index.php'), ("King's College London", 'biology', 'https://www.kcl.ac.uk/bmeis/our-departments/imaging-chemistry-biology'), ("King's College London", 'chemistry', 'https://www.kcl.ac.uk/chemistry'), ("King's College London", 'physics', 'https://www.kcl.ac.uk/physics'), ('LMU Munich', 'biology', 'https://www.med.lmu.de/de/fakultaet/lmu-medizin-international/international-studierende-und-promovierende/institute-of-medical-psychology-and-department-of-molecular-biology/'), ('LMU Munich', 'physics', 'https://www.physik.lmu.de/en/'), ('LUT University', 'physics', 'https://www.lut.fi/en/about-lut/faculties/lut-school-engineering-sciences/physics'), ('Lancaster University', 'chemistry', 'https://www.lancaster.ac.uk/chemistry/'), ('Lancaster University', 'materials science and engineering', 'https://www.lancaster.ac.uk/materials-science/research/'), ('Lancaster University', 'physics', 'https://www.lancaster.ac.uk/physics/study/current-phds/'), ('Leiden University', 'biology', 'https://www.universiteitleiden.nl/onderwijs/opleidingen/master/biology/molecular-genetics-and-biotechnology'), ('Leiden University', 'biotech engineering', 'https://www.universiteitleiden.nl/en/science/chemistry/education/masters-in-biotechnology-msc-programmes'), ('Leiden University', 'chemistry', 'https://www.universiteitleiden.nl/en/science/chemistry/mcbim'), ('Leiden University', 'physics', 'https://careers.universiteitleiden.nl/go/Engelstalige-vacatures/9653701/Index=&facetFilters={"filter1"%3A["The+Faculty+of+Science"]%2C"filter5"%3A["Leiden+Institute+of+Physics"]}&pageNumber=0'), ('Loughborough University', 'chemical engineering', 'https://www.lboro.ac.uk/study/postgraduate/subject-areas/chemical-engineering/'), ('Loughborough University', 'chemistry', 'https://www.lboro.ac.uk/departments/chemistry/'), ('Loughborough University', 'materials science and engineering', 'https://www.lboro.ac.uk/study/postgraduate/research-degrees/phd-opportunities/ai-mechanics-nonwoven-materials/'), ('Loughborough University', 'physics', 'https://www.lboro.ac.uk/departments/physics/'), ('Lund University', 'biology', 'https://www.biology.lu.se/research'), ('Lund University', 'chemistry', 'https://www.kilu.lu.se/en/internal/organisation-and-governance/strategic-plan-department-chemistry'), ('Lund University', 'physics', 'https://www.fysik.lu.se/en/about-us/job-opportunities'), ('National Centre for Scientific Research Demokritos', 'physics', 'https://www.demokritos.gr/institute/institute-of-nuclear-and-particle-physics/'), ('Newcastle University', 'biotech engineering', 'https://www.ncl.ac.uk/engineering/research/bioengineering/'), ('Newcastle University', 'physics', 'https://www.ncl.ac.uk/maths-physics/'), ('Norwegian University of Science and Technology', 'biology', 'https://www.ntnu.edu/biology/sletvik'), ('Norwegian University of Science and Technology', 'materials science and engineering', 'https://www.ntnu.edu/physics/research/materials-theory'), ('Norwegian University of Science and Technology', 'physics', 'https://www.ntnu.edu/physics/positions'), ('Okinawa Institute of Science and Technology', 'biology', 'https://www.oist.jp/research/specialty/biology'), ('Okinawa Institute of Science and Technology', 'biotech engineering', 'https://www.oist.jp/research/specialty/biotechnology'), ('Okinawa Institute of Science and Technology', 'chemistry', 'https://www.oist.jp/research/specialty/chemistry'), ('Okinawa Institute of Science and Technology', 'materials science and engineering', 'https://www.oist.jp/research/specialty/materials-science'), ('Okinawa Institute of Science and Technology', 'physics', 'https://www.oist.jp/research/specialty/physics'), ('Politecnico di Milano', 'physics', 'https://www.polimi.it/en/research/departments/physics'), ('Politecnico di Torino', 'chemical engineering', 'https://www.polito.it/en/education/phd-programmes/phd-programmes/chemical-engineering/students'), ('Politecnico di Torino', 'materials science and engineering', 'https://www.polito.it/en/education/phd-programmes/phd-programmes/physics/research-topics/materials-and-processes-for-micro-nano-technologies'), ('Politecnico di Torino', 'physics', 'https://www.polito.it/en/education/phd-programmes/phd-programmes/physics/students'), ('Queen Mary University of London', 'chemistry', 'https://www.qmul.ac.uk/spcs/chemistry/phdresearch/phd-projects/'), ('Queen Mary University of London', 'materials science and engineering', 'https://www.qmul.ac.uk/spcs/chemistry/phdresearch/phd-projects/nanotechnology-for-programmable-hybrid-materials/'), ('Queen Mary University of London', 'physics', 'https://www.qmul.ac.uk/spcs/physics-and-astronomy/'), ('RWTH Aachen University', 'biology', 'https://www.biologie.rwth-aachen.de/cms/~myc/biologie/lidx/1/'), ('RWTH Aachen University', 'physics', 'https://www.physik.rwth-aachen.de/cms/~mya/physik/lidx/1/'), ('Stockholm University', 'biology', 'https://www.su.se/department-of-molecular-biosciences-the-wenner-gren-institute/'), ('Stockholm University', 'chemistry', 'https://www.su.se/english/divisions/department-of-chemistry'), ('Stockholm University', 'physics', 'https://www.su.se/english/divisions/department-of-physics'), ('Swiss National Supercomputing Centre (CSCS)', 'physics', 'https://www.cscs.ch/science/physics/2017'), ('Technical University of Berlin', 'chemistry', 'https://www.tu.berlin/en/chemie'), ('Technical University of Berlin', 'physics', 'https://www.tu.berlin/en/physik'), ('Technical University of Denmark', 'materials science and engineering', 'https://physics.dtu.dk/research/sections/magnet/research/Superconducting-materials'), ('Technical University of Denmark', 'physics', 'https://physics.dtu.dk/'), ('Technical University of Munich', 'chemistry', 'https://www.nat.tum.de/en/nat/latest/chemistry/browse/9/'), ('Technical University of Munich', 'materials science and engineering', 'https://www.nat.tum.de/en/nat/latest/physics/article/testing-materials-for-fusion-power-plants/'), ('Technical University of Munich', 'physics', 'https://www.nat.tum.de/en/nat/latest/physics/article/opening-of-the-atomistic-modeling-center-amc-at-tum/'), ('Umeå University', 'biology', 'https://www.umu.se/en/department-of-molecular-biology/'), ('Umeå University', 'chemistry', 'https://www.umu.se/en/department-of-chemistry/'), ('Umeå University', 'materials science and engineering', 'https://www.umu.se/en/research/groups/materials/'), ('Umeå University', 'physics', 'https://www.umu.se/en/department-of-physics/'), ('University College London', 'biology', 'https://www.ucl.ac.uk/life-sciences/'), ('University College London', 'biotech engineering', 'https://www.ucl.ac.uk/life-sciences/biosciences/computational-biology/computational-biomedicine-and-biomedical-engineering'), ('University College London', 'chemical engineering', 'https://www.ucl.ac.uk/engineering/chemical-engineering/about/departmental-vacancies'), ('University College London', 'chemistry', 'https://www.ucl.ac.uk/mathematical-physical-sciences/chemistry/vacancies'), ('University College London', 'materials science and engineering', 'https://www.ucl.ac.uk/mathematical-physical-sciences/chemistry/research/materials-future'), ('University College London', 'physics', 'https://www.ucl.ac.uk/mathematical-physical-sciences/physics-astronomy/vacancies'), ('University of Auckland', 'physics', 'https://www.auckland.ac.nz/en/science/about-the-faculty/department-of-physics/about-the-department.html'), ('University of Bath', 'biology', 'https://www.bath.ac.uk/corporate-information/equality-diversity-and-inclusion-in-the-department-of-life-sciences'), ('University of Bath', 'chemical engineering', 'https://www.bath.ac.uk/departments/department-of-chemical-engineering'), ('University of Bath', 'chemistry', 'https://www.bath.ac.uk/projects/department-of-chemistry-research-consortia'), ('University of Bath', 'physics', 'https://www.bath.ac.uk/departments/department-of-physics'), ('University of Bern', 'physics', 'https://www.physik.unibe.ch/index_eng.html'), ('University of Bonn', 'chemistry', 'https://www.uni-bonn.de/de/forschung-lehre/early-career/eine-promotion-planen/spps/bigs-chemistry'), ('University of Bonn', 'physics', 'https://www.uni-bonn.de/de/forschung-lehre/early-career/eine-promotion-planen/spps/bigs-physics-and-astronomy'), ('University of Cambridge', 'biology', 'https://www.biology.cam.ac.uk/'), ('University of Cambridge', 'biotech engineering', 'https://www.cam.ac.uk/jobs/term/department-of-chemical-engineering-and-biotechnology'), ('University of Cambridge', 'chemical engineering', 'https://www.cam.ac.uk/jobs/term/department-of-chemical-engineering-and-biotechnology'), ('University of Cambridge', 'chemistry', 'https://www.cam.ac.uk/jobs/term/yusuf-hamied-department-of-chemistry'), ('University of Cambridge', 'materials science and engineering', 'https://www.cam.ac.uk/jobs/term/department-of-materials-science-and-metallurgy'), ('University of Canterbury', 'materials science and engineering', 'https://www.canterbury.ac.nz/study/uc-graduate-school/future-research-students/research-projects/phd-opportunities-in-the-field-of-materials-science-and-engineer'), ('University of Copenhagen', 'chemistry', 'https://chem.ku.dk/'), ('University of Gothenburg', 'physics', 'https://www.gu.se/en/research/physics-education-research-per'), ('University of Groningen', 'chemical engineering', 'https://www.rug.nl/bachelors/chemical-engineering/'), ('University of Groningen', 'chemistry', 'https://www.rug.nl/bachelors/chemistry/'), ('University of Groningen', 'materials science and engineering', 'https://www.rug.nl/research/zernike/materials-science/'), ('University of Hamburg', 'biology', 'https://www.biologie.uni-hamburg.de/'), ('University of Hamburg', 'chemistry', 'https://www.chemie.uni-hamburg.de/en.html'), ('University of Helsinki', 'physics', 'https://www.helsinki.fi/en/faculty-science/faculty/physics'), ('University of Innsbruck', 'biology', 'https://www.uibk.ac.at/en/faculty-of-biology/'), ('University of Innsbruck', 'chemistry', 'https://www.uibk.ac.at/en/chem-pharm/'), ('University of Innsbruck', 'physics', 'https://www.uibk.ac.at/ionen-angewandte-physik/'), ('University of Lausanne', 'biology', 'https://www.unil.ch/fbm/en/home/menuinst/formation/doctorat/life-sciences/fellowships.html'), ('University of Liverpool', 'biology', 'https://www.liverpool.ac.uk/biosciences/'), ('University of Liverpool', 'chemistry', 'https://www.liverpool.ac.uk/chemistry/'), ('University of Liverpool', 'materials science and engineering', 'https://www.liverpool.ac.uk/materials-design-manufacturing-engineering/'), ('University of Liverpool', 'physics', 'https://www.liverpool.ac.uk/physics/research/particle-physics/postgrad-places/'), ('University of Manchester', 'chemistry', 'https://www.chemistry.manchester.ac.uk/research/facilities/nap-xps/'), ('University of Nottingham', 'chemistry', 'https://www.nottingham.ac.uk/chemistry/index.aspx'), ('University of Nottingham', 'materials science and engineering', 'https://www.nottingham.ac.uk/chemistry/research/themes/materials.aspx'), ('University of Nottingham', 'physics', 'https://www.nottingham.ac.uk/physics/index.aspx'), ('University of Oxford', 'chemistry', 'https://www.chem.ox.ac.uk/jobs'), ('University of Oxford', 'materials science and engineering', 'https://www.materials.ox.ac.uk/vacancies'), ('University of Oxford', 'physics', 'https://www.physics.ox.ac.uk/'), ('University of Patras', 'chemistry', 'https://www.chem.upatras.gr/en/'), ('University of Reading', 'chemistry', 'https://www.reading.ac.uk/chemistry/phd/phd-opportunities'), ('University of Sheffield', 'materials science and engineering', 'https://www.sheffield.ac.uk/materials/postgraduate/phd-research/student-profiles/serkan-dikici'), ('University of Southern Denmark', 'biology', 'https://www.sdu.dk/en/om-sdu/institutter-centre/i_biologi'), ('University of Southern Denmark', 'chemistry', 'https://www.sdu.dk/en/om-sdu/institutter-centre/fysik_kemi_og_farmaci'), ('University of Southern Denmark', 'physics', 'https://www.sdu.dk/en/om-sdu/institutter-centre/fysik_kemi_og_farmaci'), ('University of Surrey', 'biology', 'https://www.surrey.ac.uk/school-biosciences'), ('University of Surrey', 'chemical engineering', 'https://www.surrey.ac.uk/school-chemistry-and-chemical-engineering'), ('University of Surrey', 'chemistry', 'https://www.surrey.ac.uk/school-chemistry-and-chemical-engineering'), ('University of Surrey', 'physics', 'https://www.surrey.ac.uk/school-mathematics-and-physics'), ('University of Sussex', 'biology', 'https://www.sussex.ac.uk/schools/life-sciences'), ('University of Sussex', 'chemistry', 'https://www.sussex.ac.uk/research/explore-our-research/chemistry'), ('University of Sussex', 'physics', 'https://www.sussex.ac.uk/physics/iqt/vacancies/'), ('University of Technology Sydney', 'biology', 'https://www.uts.edu.au/about/faculties/science/life-sciences'), ('University of Technology Sydney', 'biotech engineering', 'https://www.uts.edu.au/about/faculty-engineering-and-information-technology/biomedical-engineering'), ('University of Tokyo', 'physics', 'https://www.phys.s.u-tokyo.ac.jp/en/'), ('University of Vienna', 'biotech engineering', 'https://pharmcog.univie.ac.at/research/biotechnology'), ('University of Vienna', 'physics', 'https://physik.univie.ac.at/'), ('University of Warwick', 'biology', 'https://warwick.ac.uk/fac/sci/chemistry/research/chemical-structural-synthetic-biology'), ('University of Warwick', 'chemistry', 'https://warwick.ac.uk/fac/sci/chemistry/research/energy-materials'), ('University of Warwick', 'materials science and engineering', 'https://warwick.ac.uk/fac/sci/chemistry/research/energy-materials'), ('University of Warwick', 'physics', 'https://warwick.ac.uk/fac/sci/physics/vacancies/'), ('University of York', 'biology', 'https://www.york.ac.uk/biology/'), ('University of York', 'biotech engineering', 'https://www.york.ac.uk/biology/research/industrial-biotechnology/'), ('University of York', 'chemical engineering', 'https://www.york.ac.uk/biology/research/industrial-biotechnology/cracking-chemical-process-catnip/'), ('University of York', 'chemistry', 'https://www.york.ac.uk/chemistry/postgraduate/'), ('University of York', 'materials science and engineering', 'https://www.york.ac.uk/chemistry/research/functional-materials/'), ('University of York', 'physics', 'https://www.york.ac.uk/physics-engineering-technology/'), ('Uppsala University', 'biology', 'https://www.uu.se/en/department/chemistry-for-life-sciences'), ('Uppsala University', 'chemistry', 'https://www.uu.se/en/department/chemistry-for-life-sciences'), ('Uppsala University', 'physics', 'https://www.uu.se/en/department/physics-and-astronomy'), ('Utrecht University', 'biology', 'https://www.uu.nl/en/education/phd-at-the-graduate-school-of-life-sciences'), ('Utrecht University', 'chemistry', 'https://www.uu.nl/en/research/institute-for-sustainable-and-circular-chemistry'), ('Utrecht University', 'materials science and engineering', 'https://www.uu.nl/en/research/debye-institute-for-nanomaterials-science'), ('Utrecht University', 'physics', 'https://www.uu.nl/en/research/institute-for-theoretical-physics')]
+
+# V22: successful historical department entry points and explicitly identified
+# recruitment links. Revisit them; past retrieval is not evidence of availability.
+NEW_ENTRY_POINTS = {
+    'University of Oxford':['https://krishnan.chem.ox.ac.uk/opportunities'],
+    'University of Zurich':['https://www.cmszh.uzh.ch/en/Open-PhD-Theses.html'],
+    'University of Melbourne':['https://chemistry.unimelb.edu.au/study/graduate-research'],
+    'University of Otago':['https://www.otago.ac.nz/chemistry/study/postgraduate'],
+    'University of Bonn':['https://www.gradschool.physics.uni-bonn.de/applying/applying-for-phd-in-bonn-or-cologne'],
+}
+PORTAL_ROOTS.update({u:n for n,urls in NEW_ENTRY_POINTS.items() for u in urls})
+SOURCE_SEEDS['EURAXESS'].append('https://euraxess.ec.europa.eu/jobs')
+SOURCE_SEEDS['DAAD']=['https://www.daad.de/en/studying-in-germany/phd-studies-research/finding-a-phd-position/']
+# Use known institution domains for outbound job links. No third-party scraping
+# API, proxy service, authentication, or access-control workaround.
+def department_entry(u,t=''):
+    p=urlsplit(u)
+    text=u+' '+(t or '')
+    if NOISE.search(text) or JOBTITLE.search(t or '') or re.search(r'/staff/|/researchers/|/profile/|\.pdf$|/publications?/|summer.jobs|head.of.operations|senior.research|professur|professor|/vacancy-overview/[^/]+|/open-positions/[^/]+|/our-staff|/faculty-members|/faculty-affairs|/digital-platforms|/colloqui|/kolloqui|/casestudies|/distinctions|/equality-and-diversity|/research-news|/masters/|/202[0-6]/|202[0-4]-202[0-5]|(?:news|blogs|studerende)\.',u,re.I):return ()
+    if len(p.path.split('/'))>11 or not (DEPT_STRUCTURE.search(text) or re.search(r'\bdepartment\b|\bschool\b|\bfaculty\b',t or '',re.I)):return ()
+    return dept_fields(u,t)
+
+def merge_duplicates(rows,latest,body_map):
+    # Cross-domain merge needs same institution, specific title, same explicit
+    # closing date AND overlapping advertisement text or a shared job reference.
+    # No merging on title alone, and no counting another URL's check as a pass.
+    def grams(s):
+        words=re.findall(r'\w+',s.casefold())
+        return set(zip(words,words[1:],words[2:],words[3:],words[4:]))
+    def refs(s):
+        return set(re.findall(r'(?:reference (?:number|no\.?|id)|vacancy (?:number|id)|job (?:number|id))\s*[:#]?\s*([A-Z0-9][A-Z0-9-]{4,})\b',s,re.I))
+    out=[]; groups=defaultdict(list); aliases=[]; url_ids={}
+    for row in sorted(rows,key=lambda a:(not a[2].startswith('shortlist'),a[9]!='1,2,3',-a[3],a[1])):
+        n,u,b,score,d,f,t=row[:7]
+        k=(n,topic_key(t),d)
+        if (n,stable_key(u)) in url_ids:
+            aliases.append((n,url_ids[n,stable_key(u)][1],u,'same URL identity'))
+            continue
+        a=body_map.get((n,u),'')
+        merged=False
+        for other in groups[k]:
+            v=other[1]; btext=body_map.get((n,v),'')
+            ra,rb=refs(a),refs(btext)
+            shared=bool(ra&rb)
+            if ra and rb and not shared:continue
+            similar=False
+            if k[1] and d!='unknown' and ';' not in d and len(a)>500 and len(btext)>500:
+                aa,bb=grams(a),grams(btext)
+                similar=len(aa&bb)/max(1,min(len(aa),len(bb)))>=.70 and min(len(aa),len(bb))>=70
+            if stable_key(u)==stable_key(v) or (f==other[5] and k[1] and d!='unknown' and ';' not in d and (shared or similar)):
+                aliases.append((n,v,u,'same URL identity' if stable_key(u)==stable_key(v) else 'same title, deadline and '+('reference number' if shared else 'overlapping advertisement text')))
+                merged=True;break
+        if not merged:
+            groups[k].append(row);out.append(row);url_ids[n,stable_key(u)]=row
+    return out,aliases
+
 
 def extra_assessment(x,body,url):
     t=' '.join(body.split())
@@ -1047,7 +1158,7 @@ def render_report(path,run,ranked,changes,active,counts,dept,source_coverage,sou
         return '<a rel="noreferrer" href="'+esc(url)+'">'+esc(label)+'</a>' if canonical(url) else esc(label)
     markup=['''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>Doctoral opportunities</title><style>
     *{box-sizing:border-box}body{font:16px/1.53 system-ui,sans-serif;background:#f6f7f5;color:#182f39;margin:0 auto;padding:32px 5%;max-width:1070px}header{border-top:5px solid #166858}h1{font:2.4em Georgia;margin:15px 0}h2{font-size:1.28em;margin-top:32px}h3{margin:5px 0;line-height:1.3}article{padding:20px;margin:12px 0;background:white;border:1px solid #d6dfdb;border-radius:10px;overflow-wrap:anywhere}a{color:#095e56;text-underline-offset:3px}p{margin:8px 0}small{color:#476272}.stats{display:flex;flex-wrap:wrap;gap:12px 30px;padding:13px 0;border-block:1px solid #c9d6d1}.stats b{font-size:1.55em;display:block}.warn{color:#8e440c}summary{cursor:pointer;color:#115e57}details{margin-top:10px}table{width:100%;border-collapse:collapse;font-size:.93em}td,th{padding:6px;border-bottom:1px solid #d5dfda;text-align:left}nav{display:flex;gap:16px;flex-wrap:wrap} @media print{article{break-inside:avoid}body{padding:0;background:white}nav{display:none}}
-    </style><header><p>V21 &nbsp; / &nbsp; '''+esc(run[:10])+' UTC · '+('Final run report' if complete else 'Partial run, verification incomplete')+'</p><h1>Doctoral opportunities</h1></header>']
+    </style><header><p>V22 &nbsp; / &nbsp; '''+esc(run[:10])+' UTC · '+('Final run report' if complete else 'Partial run, verification incomplete')+'</p><h1>Doctoral opportunities</h1></header>']
     markup.append('<div class="stats">'+''.join('<span><b>'+esc(a)+'</b>'+esc(b)+'</span>' for a,b in [(len(valid),'Shortlisted'),(len(manual),'To review'),(str(reached)+'/'+str(len(active)),'Institutions reached in all passes'),(sum(bool(r[3]) and r[0] in active for r in dept),'Department groups reached')])+'</div>')
     markup.append('<p>Scores use your private rules. A paid doctoral contract counts as funding evidence. Check fee obligations, eligibility and closing times on the linked page. Document mentions may include alternatives.</p><nav><a href="#short">Shortlist</a><a href="#review">Manual review</a><a href="#changes">Changes</a><a href="#coverage">Coverage</a></nav>')
     for tag,title,rows in [('short','Shortlist · three successful checks',valid),('review','Manual review · missing or conflicting evidence',manual)]:
@@ -1063,7 +1174,11 @@ def render_report(path,run,ranked,changes,active,counts,dept,source_coverage,sou
             if r[15]:markup.append(anchor(r[15],'Programme page')+' ')
             if r[23]:markup.append(anchor(r[23],'General salary policy'))
             markup.append('</details></article>')
-    markup.append('<h2 id="changes">Changes since the last completed V21 run</h2><p>The first run creates a baseline. A failed check does not establish closure.</p>')
+    near=[r for r in ranked if 50<=r[3]<60]
+    markup.append('<h2>Near-threshold opportunities</h2><p>These are outside the 60% filter and are not shortlisted. Review transferable skills manually.</p>')
+    for r in sorted(near,key=lambda a:-a[3])[:30]:
+        markup.append('<p>'+esc(r[3])+'% · '+esc(r[0])+' · '+anchor(r[1],r[6])+' · '+esc(r[4])+'</p>')
+    markup.append('<h2 id="changes">Changes since the last completed run</h2><p>The first run creates a baseline. A failed check does not establish closure.</p>')
     for s,n,t,d,u,old,b in changes:
         if s not in ('unchanged','baseline'):markup.append('<p>'+esc(s)+' · '+esc(n)+' · '+anchor(u,t)+'</p>')
     markup.append('<h2 id="coverage">Coverage and access gaps</h2><p>Coverage is limited by the time budget, known pages and permitted access. A successful visit can be a landing page.</p><details><summary>Institutions without three successful passes ('+str(len(missing))+')</summary>'+esc(' · '.join(missing))+'</details>')
@@ -1071,7 +1186,7 @@ def render_report(path,run,ranked,changes,active,counts,dept,source_coverage,sou
     for name in SOURCE_SEEDS:
         rows=[r for r in source_coverage if r[0]==name and r[3]!='not_attempted']
         markup.append('<tr><td>'+esc(name)+'</td><td>'+str(sum(r[3]=='ok' for r in rows))+' / '+str(len(rows))+'</td><td>'+str(sum(r[0]==name for r in source_leads))+'</td></tr>')
-    markup.append('</table><p>See department_passes.csv for individual fields, source_matches.csv for possible duplicates and application_evidence.csv for document excerpts.</p></html>')
+    markup.append('</table><p>See department_registry.csv, department_gaps.csv, duplicate_aliases.csv, linked_application_evidence.csv, department_passes.csv for individual fields, source_matches.csv for possible duplicates and application_evidence.csv for document excerpts.</p></html>')
     path.write_text(''.join(markup),encoding='utf-8')
 
 
@@ -1190,6 +1305,7 @@ def main():
     CREATE TABLE IF NOT EXISTS v17_links(name TEXT,parent TEXT,child TEXT,kind TEXT,label TEXT,last_seen TEXT,PRIMARY KEY(name,parent,child));
     """)
     c.executescript('CREATE INDEX IF NOT EXISTS v21_links_child ON v17_links(name,child,last_seen); CREATE INDEX IF NOT EXISTS v21_visits_run ON visits(run,name,url,pass); CREATE INDEX IF NOT EXISTS v21_assessment_run ON v8_assessments(run);')
+    c.execute('CREATE TABLE IF NOT EXISTS v22_departments(name TEXT,field TEXT,url TEXT,origin TEXT,last_success TEXT,PRIMARY KEY(name,field,url))')
     names=list(REGISTRY)
     limit=max(1,int(os.getenv('SEARCH_LIMIT',str(len(names)))))
     full_run=limit>=min(EUROPE_COUNT,len(names)) or limit>=len(names)
@@ -1207,6 +1323,10 @@ def main():
                 u=canonical(x.get('url',''))
                 if n in REGISTRY and u and allowed_host(n,urlsplit(u).hostname,REGISTRY[n]):
                     roots[n].add(u)
+    # Persist known department entry points separately from job listings.
+    for n,f,u in DEPARTMENT_SEEDS:
+        if n in REGISTRY and allowed_host(n,urlsplit(u).hostname,REGISTRY[n]):
+            c.execute('INSERT OR IGNORE INTO v22_departments VALUES (?,?,?,?,?)',(n,f,u,'historical successful retrieval; recheck required',''))
     # Copy historical alias inventory without deleting original rows.
     for old,new in ALIASES.items():
         if old!=new:
@@ -1220,6 +1340,8 @@ def main():
           title=CASE WHEN (v5_inventory.title IS NULL OR trim(v5_inventory.title)='' OR v5_inventory.title IN ('Official listing seed','Institution homepage')) AND length(excluded.title)>0 THEN excluded.title ELSE v5_inventory.title END,
           snippet=CASE WHEN (v5_inventory.snippet IS NULL OR trim(v5_inventory.snippet)='') AND length(excluded.snippet)>0 THEN excluded.snippet ELSE v5_inventory.snippet END""",safe)
     add_rows((n,u,'Institution homepage' if u=='https://'+REGISTRY[n]+'/' else 'Official listing seed','seed') for n,us in roots.items() for u in us)
+    for n,f,u in c.execute('SELECT name,field,url FROM v22_departments'):
+        if n in REGISTRY:add_rows([(n,u,f+' department recruitment entry','department registry')])
     # Import all historical high-match advertisements, not just last run.
     # Expired dates remain in the watch report but are excluded from daily priority.
     for n,u,stamp,raw in c.execute('SELECT name,url,run,assessment FROM v8_assessments ORDER BY run'):
@@ -1241,6 +1363,7 @@ def main():
     identities={}; body_keys={}; latest={}; good={}; valid_passes=defaultdict(set)
     signatures=defaultdict(set)
     visits_by={}
+    evidence_bodies={}; guide_links=defaultdict(set); guide_bodies={}
     current_bodies={}; document_rows=[]; regional_calls={}; retries=[]; source_parent={}; phase_counts=defaultdict(int)
     def write_csv(file,header,rows):
         with open(out/(file+'.csv'),'w',newline='',encoding='utf-8') as f:
@@ -1263,9 +1386,19 @@ def main():
         c.execute('INSERT OR REPLACE INTO v10_state VALUES (?,?,?,?,?)',(n,u,stamp,status,digest))
         with LINK_LOCK: links=LINKS.pop((n,u),[])
         add_rows(links)
+        if status=='ok':
+            # Learn only directly retrieved plausible department entry URLs.
+            row=c.execute('SELECT title FROM v5_inventory WHERE name=? AND url=?',(n,u)).fetchone()
+            retrieved_title=body.split('\n',1)[0].removeprefix('TITLE: ') if body.startswith('TITLE: ') else ''
+            for f in department_entry(u,retrieved_title or (row[0] if row else '')):
+                c.execute('INSERT INTO v22_departments VALUES (?,?,?,?,?) ON CONFLICT(name,field,url) DO UPDATE SET last_success=excluded.last_success',(n,f,u,'retrieved department candidate',run))
+            if support_kind(u,'')=='application_guide' or (n,u) in guide_links:
+                guide_bodies[n,u]=body[:30000]
         if CLOSED.search(body[:800]) and status=='ok':closed[stable_key(u)]='closed'
         for _,dest,label,_ in clean_rows(links):
             kind=support_kind(dest,label) or source_link_kind(n,dest,label)
+            if kind=='application_guide' and status=='ok' and allowed_host(n,urlsplit(dest).hostname,REGISTRY[n]) and dest!=u:
+                guide_links[n,dest].add(u)
             if kind=='project_document' and status=='ok':live_edges.add((n,u,dest,phase))
             if kind=='advertisement' and plausible(label,dest) and (TOPIC.search(label+' '+dest) or urlsplit(dest).hostname in ATS):highlighted.add((n,dest))
             if kind: provenance.append((n,u,dest,label,kind))
@@ -1341,6 +1474,14 @@ def main():
         x['live_status']='advertisement retrieved; application eligibility not confirmed'
         x['rechecked_in_pass3']=phase==3 and valid_passes[n,u]=={1,2,3}
         latest[n,u]=x;good[n,u]=True
+        evidence_bodies[n,u]=body[:30000]
+        # Only guides directly linked by a promising advertisement get priority.
+        if x['compatibility_score']>=50:
+            guide=x.get('salary_reference','')
+            if guide and allowed_host(n,urlsplit(guide).hostname,REGISTRY[n]):
+                guide_links[n,guide].add(u)
+                add_rows([(n,guide,'General salary policy','supporting guidance')])
+            highlighted.update((n,g) for (org,g),parents in guide_links.items() if org==n and u in parents)
         c.execute('INSERT OR REPLACE INTO v8_assessments VALUES (?,?,?,?,?)',(run,n,u,json.dumps(x,ensure_ascii=False),body[:100000]))
         c.execute('INSERT OR REPLACE INTO v5_candidates VALUES (?,?,?,?,?,?)',(run,n,u,*cand))
         m=TOPIC.search(body)
@@ -1389,19 +1530,38 @@ def main():
             row.extend([' | '.join(why),x.get('deadline_context',''),x.get('application_section',''),x.get('salary_reference',''),x.get('time_warning','')])
             ranked.append(row)
             if confirmed: shortlist.append(row)
-        unique={}
-        for row in sorted(ranked,key=lambda x:(x[2]!='shortlist; live page rechecked',-x[3],x[0],x[1])):
-            unique.setdefault(stable_key(row[1]),row)
-        ranked=list(unique.values())
+        ranked,duplicate_rows=merge_duplicates(ranked,latest,evidence_bodies)
+        write_csv('duplicate_aliases',['institution','retained_url','alternate_url','evidence'],duplicate_rows)
+        # Preserve daily history when the preferred official URL switches.
+        # A partial run never changes the history baseline.
+        if complete:
+            for n,u,v,reason in duplicate_rows:
+                old=stable_key(v); new=stable_key(u)
+                if old==new:continue
+                if not c.execute('SELECT 1 FROM v21_history WHERE identity=?',(new,)).fetchone():
+                    c.execute('UPDATE v21_history SET identity=?,url=? WHERE identity=?',(new,u,old))
+                else:
+                    # Only remove the redundant history identity, not stored visit or assessment data.
+                    c.execute('DELETE FROM v21_history WHERE identity=?',(old,))
+        write_csv('linked_application_evidence',['institution','advertisement','guide_url','pass1','pass2','pass3','evidence','status'],(
+          (n,parent,g,*(visits_by.get((n,g,p),'not_attempted') for p in (1,2,3)),
+           ' | '.join(evidence(r'funding|tuition|stipend|application deadline|transcripts?|diploma|curriculum vitae|motivation letter|reference letter',guide_bodies.get((n,g),''))),
+           'supporting guidance only; verify applicability to the specific vacancy')
+          for (n,g),parents in guide_links.items() for parent in parents
+          if (n,parent) in latest and latest[n,parent]['compatibility_score']>=50))
         shortlist=[row for row in ranked if row[2]=='shortlist; live page rechecked']
         write_csv('ranked_review',header,sorted(ranked,key=lambda x:(-x[3],x[0],x[1])))
         write_csv('shortlist',header,sorted(shortlist,key=lambda x:(-x[3],x[4],x[0])))
+        write_csv('near_threshold',header,sorted((row for row in ranked if 50<=row[3]<60),key=lambda x:(-x[3],x[4],x[0])))
         changes=collect_changes(c,run,ranked,today,closed,complete,active)
         write_csv('daily_changes',['status','institution','title','deadline','url','previous_seen','bucket'],changes)
         write_csv('application_evidence',['institution','url','document','evidence'],((n,u,doc,' | '.join(ev)) for (n,u),x in latest.items() if x['compatibility_score']>=60 for doc,ev in x['application_document_mentions'].items() if ev))
         official=defaultdict(list)
         for row in ranked:
             if topic_key(row[6]):official[topic_key(row[6])].append(row[1])
+        for n,u,v,reason in duplicate_rows:
+            for row in ranked:
+                if row[1]==u and topic_key(row[6]):official[topic_key(row[6])].append(v)
         grouped=defaultdict(list)
         for src,link,title,*_ in source_leads:
             if src!='official link':grouped[topic_key(title) or stable_key(link)].append((src,link,title))
@@ -1417,17 +1577,23 @@ def main():
         for n,u,t,sn in c.execute('SELECT name,url,title,snippet FROM v5_inventory'):
             if n in REGISTRY:inv[n].append((u,t or '',sn or ''))
         dept=[]; field_detail=[]
+        registered=defaultdict(set); registry_rows=[]
+        for n,f,u,origin,last in c.execute('SELECT * FROM v22_departments'):
+            registered[n,f].add(u)
+            registry_rows.append((n,f,u,origin,last,*(visits_by.get((n,u,p),'not_attempted') for p in (1,2,3))))
+        write_csv('department_registry',['institution','field','url','origin','last_success_run','pass1','pass2','pass3'],registry_rows)
         for n in names:
             byfield=defaultdict(set)
             for u,t,sn in inv[n]:
                 if NOISE.search(u+' '+t) or url_class(u,t,sn)!='department_or_group':continue
                 for field in dept_fields(u,t):byfield[field].add(u)
             for field in DEPT_PATTERNS:
-                urls=byfield[field]
+                urls=byfield[field]|registered[n,field]
                 passed=[{u for u in urls if visits_by.get((n,u,p))=='ok'} for p in (1,2,3)]
                 seen=set.union(*passed)
                 dept.append((n,field,len(urls),len(seen),'identified links fetched; completeness unknown' if seen else 'identified but not retrieved' if urls else 'department not discovered; existence not established'))
                 field_detail.append((n,field,*map(len,passed),len(set.intersection(*passed)),min(seen,default='')))
+        write_csv('department_gaps',['institution','field','state'],((n,f,'outside configured limit' if n not in active else status) for n,f,known,reached,status in dept))
         write_csv('department_passes',['institution','field','pass1_ok','pass2_ok','pass3_ok','same_urls_all_three','example_url'],field_detail)
         write_csv('department_coverage',['institution','department','identified_urls','successful_urls','status'],dept)
         write_csv('institutions',['name','run','inventory_urls','pass1_ok','pass2_ok','pass3_ok','status'],((n,run,len(inv[n]),counts[n,1],counts[n,2],counts[n,3], 'all three passes retrieved pages; completeness unknown' if all(counts[n,p]>0 for p in (1,2,3)) else 'partial or no retrieval' if n in active else 'outside configured limit') for n in names))
@@ -1436,6 +1602,14 @@ def main():
     def build_queue(phase,wave=0):
         groups=defaultdict(list); fields_by=defaultdict(list)
         monitored=watch_rows()
+        department_urls=defaultdict(set); candidates=defaultdict(list)
+        for n,f,u,origin,last in c.execute('SELECT name,field,url,origin,last_success FROM v22_departments'):
+            department_urls[n,u].add(f)
+            if n in active and (n,u,phase) not in visits_by:
+                candidates[n,f].append((0 if RECRUIT.search(u) else 1,0 if last else 1, len(urlsplit(u).path.split('/')),len(u),u))
+        # Reserve at most two priority entry points per field. A growing
+        # registry must not displace individual vacancies from the queue.
+        dept_priority={(n,x[-1]) for (n,f),items in candidates.items() for x in sorted(items)[:2]}
         live_docs={(n,u) for n,u in c.execute("SELECT name,child FROM v17_links WHERE last_seen=? AND kind='project_document'",(run,))}
         # A watched project PDF needs its live parent checked before the child.
         parents={(n,p) for n,p,u in c.execute("SELECT name,parent,child FROM v17_links WHERE kind='project_document'") if (n,u) in monitored or (n,u) in live_docs}
@@ -1446,11 +1620,11 @@ def main():
             t=t or ''
             kind=url_class(u,t,sn); text=t+' '+u
             if kind=='deferred' and source_link_kind(n,u,t)=='advertisement' and not NOISE.search(text):kind='vacancy'
-            fields=dept_fields(u,t)
+            fields=set(dept_fields(u,t))|department_urls.get((n,u),set())
             if (n,u) in parents:priority=0
             elif (n,u) in monitored or ((n,u) in latest and latest[n,u]['compatibility_score']>=60):priority=1
             elif (n,u) in live_docs or (n,u) in highlighted:priority=2
-            elif u in roots[n]:priority=3
+            elif u in roots[n] or (n,u) in dept_priority:priority=3
             elif (n,u) in latest and latest[n,u]['compatibility_score']>=50:priority=4
             elif kind in ('archive','deferred') and not regional_project_path(u) or NOISE.search(text) and not JOBTITLE.search(t or ''):continue
             else:
@@ -1460,7 +1634,7 @@ def main():
             scientific=0 if TOPIC.search(text) or re.search(r'nanocrystal|nanoparticle|soft.matter|simulation|computational|coarse.grain|colloid',text,re.I) else 1
             score=(priority,scientific,0 if RECRUIT.search(text) else 1,0 if fields else 1,1 if status in ('blocked','error','redirect_external') else 0,stamp or '',u)
             groups[n].append(score)
-            if kind=='department_or_group' and not NOISE.search(text):
+            if (kind=='department_or_group' or (n,u) in department_urls) and not NOISE.search(text):
                 for f in fields:fields_by[n,f].append(dept_rank(u,t,stamp,status))
         cap=max(10,int(os.getenv('URL_CAP_PER_PHASE','65')))
         queues={}
@@ -1549,7 +1723,7 @@ def main():
         write_csv('progress',['run','phase','planned_institutions','recorded_visits','successful_visits','unattempted_planned','status'],passes_finished)
     report(complete=all(row[-1]=='finished' for row in passes_finished))
     c.close()
-    print('V21-public finished. See institutions.csv, department_coverage.csv, ranked_review.csv and shortlist.csv. Coverage is bounded, not exhaustive.',flush=True)
+    print('V22-public finished. See institutions.csv, department_coverage.csv, ranked_review.csv and shortlist.csv. Coverage is bounded, not exhaustive.',flush=True)
 
 if __name__=='__main__':
     main()
