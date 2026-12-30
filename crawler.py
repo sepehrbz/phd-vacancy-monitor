@@ -1,7 +1,8 @@
-"""V23-public: persistent watchlist, linked project evidence, iterative three-pass institutional crawl."""
+"""V24-public: persistent watchlist, linked project evidence, iterative three-pass institutional crawl."""
 import json
 import hashlib
 import csv, os, re, sqlite3, time, datetime, requests
+import tempfile, zipfile
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 from collections import defaultdict, deque
@@ -1409,7 +1410,13 @@ def freshness_details(body,url,deadline,today=None):
 
 def main():
     run=now()
-    out=Path('reports'); out.mkdir(exist_ok=True)
+    final_dir=Path('reports'); final_dir.mkdir(exist_ok=True)
+    # Clear only our own prior generated outputs; never delete existing legacy reports.
+    for name in ('positions.csv','troubleshooting.zip'):
+        (final_dir/name).unlink(missing_ok=True)
+    # Detailed CSVs are temporary; only two new user-facing files are published.
+    staging=tempfile.TemporaryDirectory(prefix='phd-report-')
+    out=Path(staging.name)
     c=sqlite3.connect('search.sqlite')
     c.executescript("""
     CREATE TABLE IF NOT EXISTS v21_history(identity TEXT PRIMARY KEY,url TEXT,name TEXT,title TEXT,deadline TEXT,signature TEXT,last_seen TEXT,state TEXT);
@@ -1739,6 +1746,61 @@ def main():
         write_csv('institutions',['name','run','inventory_urls','pass1_ok','pass2_ok','pass3_ok','status'],((n,run,len(inv[n]),counts[n,1],counts[n,2],counts[n,3], 'all three passes retrieved pages; completeness unknown' if all(counts[n,p]>0 for p in (1,2,3)) else 'partial or no retrieval' if n in active else 'outside configured limit') for n in names))
         write_csv('regional_coverage',['region','registered_institutions','all_three_passes','any_success','verified_shortlist'],((region,len(orgs),sum(all(counts[n,p]>0 for p in (1,2,3)) for n in orgs),sum(any(counts[n,p]>0 for p in (1,2,3)) for n in orgs),sum(row[0] in orgs for row in shortlist)) for region,orgs in [('Europe',[n for n in names if n not in REGIONAL_NAMES])]+[(r,[n for n in names if n in REGIONAL_ROOTS and REGIONAL_ROOTS[n][0]==r]) for r in ('Japan','China','Australia','New Zealand')]))
         render_report(out/'daily_report.html',run,ranked,changes,active,counts,dept,source_coverage,source_leads,complete)
+        # Keep the original data and application evidence, but publish a single
+        # sorted positions table. Unverified candidates stay visibly separate.
+        changes_by_url={(n,u):state for state,n,t,d,u,old,b in changes}
+        position_fields=['run_utc','run_status','record_type','change_status','region']+header
+        matched=[r for r in ranked if r[3]>=60]
+        matched.sort(key=lambda r:(not r[2].startswith('shortlist'),r[4]=='unknown',r[4],-r[3],r[0],r[1]))
+        outcome='complete' if complete else 'partial; no verified shortlist'
+        position_path=out/'positions.csv'
+        def safe_cell(v):
+            return "'"+v if isinstance(v,str) and v.lstrip().startswith(('=','+','-','@')) else v
+        with position_path.open('w',newline='',encoding='utf-8-sig') as f:
+            w=csv.writer(f);w.writerow(position_fields)
+            for row in matched:
+                n,u=row[:2]
+                region=REGIONAL_ROOTS[n][0] if n in REGIONAL_ROOTS else 'Europe'
+                w.writerow(tuple(safe_cell(v) for v in [run,outcome,'vacancy',changes_by_url.get((n,u),'not classified'),region]+row))
+            if not matched:
+                # A summary row is deliberately not a vacancy; an empty search
+                # does not mean there are no positions on inaccessible websites.
+                w.writerow([run,outcome,'run_summary','No matches at 60% or higher in this run','']+['']*len(header))
+        visits_status=defaultdict(int)
+        for (_,_,phase),status in visits_by.items():visits_status[status]+=1
+        by_source={}
+        for n in SOURCE_SEEDS:
+            rows=[row for row in source_coverage if row[0]==n]
+            by_source[n]={'attempted':sum(r[3]!='not_attempted' for r in rows),
+                          'successful':sum(r[3]=='ok' for r in rows),
+                          'not_attempted':sum(r[3]=='not_attempted' for r in rows),
+                          'unverified_leads':sum(r[0]==n for r in source_leads)}
+        active_depts=[r for r in dept if r[0] in active]
+        summary={'version':'V24-public','run_utc':run,'run_status':outcome,
+                 'positions_at_least_60':len(matched),'verified_shortlist':len(shortlist),
+                 'manual_review':len(matched)-len(shortlist),
+                 'configured_institutions':len(names),'active_institutions':len(active),
+                 'institutions_reached_all_three':sum(all(counts[n,p]>0 for p in (1,2,3)) for n in active),
+                 'active_department_combinations':len(active_depts),
+                 'department_combinations_reached':sum(r[3]>0 for r in active_depts),
+                 'visit_status_counts':dict(visits_status),'source_summary':by_source,
+                 'passes':[dict(zip(('run','phase','planned_institutions','recorded_visits','successful_visits','unattempted_planned','status'),r)) for r in passes_finished],
+                 'coverage_note':'A retrieved page does not prove exhaustive vacancy or departmental coverage. Unverified leads are not confirmed funding or availability.',
+                 'details':'All original technical reports and evidence are included as CSV/HTML entries in this ZIP. The workflow adds the crawl log when encrypting.'}
+        (out/'run_summary.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2),encoding='utf-8')
+        # Compress raw reports only once. The original reports remain available
+        # to technical reviewers without requiring dozens of individual uploads.
+        with tempfile.TemporaryDirectory(dir=final_dir) as publish:
+            publish=Path(publish)
+            with zipfile.ZipFile(publish/'troubleshooting.zip','w',zipfile.ZIP_DEFLATED,compresslevel=6) as z:
+                z.write(out/'run_summary.json','run_summary.json')
+                for file in sorted(out.iterdir()):
+                    if file.name not in ('positions.csv','run_summary.json') and file.is_file():
+                        z.write(file,'details/'+file.name)
+            (publish/'positions.csv').write_bytes(position_path.read_bytes())
+            os.replace(publish/'troubleshooting.zip',final_dir/'troubleshooting.zip')
+            os.replace(publish/'positions.csv',final_dir/'positions.csv')
+
     def build_queue(phase,wave=0):
         groups=defaultdict(list); fields_by=defaultdict(list); directories=defaultdict(list)
         monitored=watch_rows()
@@ -1874,7 +1936,8 @@ def main():
         write_csv('progress',['run','phase','planned_institutions','recorded_visits','successful_visits','unattempted_planned','status'],passes_finished)
     report(complete=all(row[-1]=='finished' for row in passes_finished))
     c.close()
-    print('V23-public finished. See institutions.csv, department_coverage.csv, ranked_review.csv and shortlist.csv. Coverage is bounded, not exhaustive.',flush=True)
+    staging.cleanup()
+    print('V24-public finished. See reports/positions.csv and reports/troubleshooting.zip. Coverage is bounded, not exhaustive.',flush=True)
 
 if __name__=='__main__':
     main()
