@@ -74,16 +74,43 @@ def pack_state(db, output, pw):
         save_atomic(output,encrypt(buf.getvalue(),pw))
 
 def pack_reports(directory, log, output, pw):
-    directory = Path(directory)
+    """Encrypt exactly two reports. Include run log inside the technical ZIP.
+    On a failed run without finished reports, publish a clearly failed bundle,
+    never a misleading empty success report or files from a previous version.
+    Existing encrypted archives and state encryption stay compatible.
+    """
+    import csv
+    import json
+    import shutil
+    directory, log = Path(directory), Path(log)
+    positions = directory/"positions.csv"
+    technical = directory/"troubleshooting.zip"
     buf = io.BytesIO()
-    with zipfile.ZipFile(buf,"w",zipfile.ZIP_DEFLATED,compresslevel=6) as z:
-        if directory.is_dir():
-            for f in sorted([*directory.glob("*.csv"), directory / "daily_report.html"]):
-                if f.is_file() and not f.is_symlink():
-                    z.write(f,"reports/"+f.name)
-        if Path(log).is_file():
-            z.write(log,"diagnostics/crawl.log")
-    save_atomic(output,encrypt(buf.getvalue(),pw))
+    with tempfile.TemporaryDirectory() as td:
+        td=Path(td)
+        combined=td/"troubleshooting.zip"
+        ready=all(f.is_file() and not f.is_symlink() for f in (positions,technical))
+        if ready:
+            shutil.copyfile(technical,combined)
+            with zipfile.ZipFile(combined,"a",zipfile.ZIP_DEFLATED,compresslevel=6) as inner:
+                if inner.namelist().count("run_summary.json")!=1:
+                    raise ValueError("Invalid technical report.")
+                if log.is_file() and not log.is_symlink() and "crawl.log" not in inner.namelist():
+                    inner.write(log,"crawl.log")
+        else:
+            positions=td/"positions.csv"
+            with positions.open("w",encoding="utf-8-sig",newline="") as f:
+                w=csv.writer(f)
+                w.writerow(["run_status","record_type","message"])
+                w.writerow(["failed or incomplete","run_summary","No finalized positions report was produced; inspect troubleshooting.zip."])
+            with zipfile.ZipFile(combined,"w",zipfile.ZIP_DEFLATED,compresslevel=6) as inner:
+                inner.writestr("run_summary.json",json.dumps({"run_status":"failed or incomplete","message":"Final report pair missing; no vacancy result is asserted."},indent=2))
+                if log.is_file() and not log.is_symlink():
+                    inner.write(log,"crawl.log")
+        with zipfile.ZipFile(buf,"w",zipfile.ZIP_DEFLATED,compresslevel=6) as z:
+            z.write(positions,"reports/positions.csv")
+            z.write(combined,"reports/troubleshooting.zip",compress_type=zipfile.ZIP_STORED)
+        save_atomic(output,encrypt(buf.getvalue(),pw))
 
 def unpack(source, destination, pw, state_only=False):
     source, destination = Path(source), Path(destination)
